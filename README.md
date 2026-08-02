@@ -131,9 +131,9 @@ Games are hosted as GitHub release assets with SHA-256 checksums in `games.xml`.
 
 ## Related Projects
 
-- [zorkie](https://github.com/avwohl/zorkie) — ZIL/ZILF compiler producing Z-machine story files
-- [z2js](https://github.com/avwohl/z2js) — Z-machine to JavaScript compiler
-- [zwalker](https://github.com/avwohl/zwalker) — Z-machine test runner and game walker
+- [zorkie](https://github.com/avwohl/zorkie) — Python compiler for the Infocom ZIL language and the ZILF dialect. It writes Z-machine story files.
+- [z2js](https://github.com/avwohl/z2js) — Python compiler for interactive fiction. It compiles Z-machine story files to JavaScript, and it supports versions 1 through 8.
+- [zwalker](https://github.com/avwohl/zwalker) — Walkthrough generator and test runner for Z-machine interactive fiction. It has a CZECH-compliant interpreter, an AI solver, and a replay harness.
 
 ## License
 
