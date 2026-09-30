@@ -63,71 +63,13 @@ open HearZork.xcodeproj
 
 Select **HearZork_iOS** or **HearZork_macOS** and build. The first build takes about a minute.
 
-### Running tests
+## Documentation
 
-```bash
-xcodebuild test -project HearZork.xcodeproj -scheme HearZorkTests \
-  -destination 'platform=iOS Simulator,name=iPhone 16'
-```
-
-25 tests covering memory, text encoding, dictionary lookup, game execution, and the Czech compliance suite.
-
-## Project Structure
-
-```
-hearzork/
-├── HearZork/
-│   ├── App/              Entry point (HearZorkApp.swift)
-│   ├── ZMachine/         Z-machine interpreter core
-│   │   ├── Memory.swift       Memory model, packed addresses, save/restore
-│   │   ├── Header.swift       64-byte header parsing
-│   │   ├── TextDecoder.swift  Z-text decoding and encoding
-│   │   ├── ObjectTable.swift  Object tree, attributes, properties
-│   │   ├── Dictionary.swift   Dictionary parsing, tokenization, lookup
-│   │   ├── Instruction.swift  Instruction decoder (all four forms)
-│   │   ├── Processor.swift    Execution engine, all opcodes
-│   │   └── IOSystem.swift     I/O protocol and test harness
-│   ├── Voice/            Speech recognition and text-to-speech
-│   │   ├── SpeechInput.swift  SFSpeechRecognizer, vocabulary boosting
-│   │   └── SpeechOutput.swift AVSpeechSynthesizer, rate/pitch control
-│   ├── Model/            Game catalog, downloader, storage
-│   └── UI/               SwiftUI views
-│       ├── LibraryView.swift  Catalog browser, import, game list
-│       ├── ConsoleView.swift  Game console, voice indicator
-│       ├── AboutView.swift    About screen with GitHub link
-│       └── GameViewModel.swift Bridges Z-machine, UI, and voice
-├── Tests/                Unit and compliance tests
-├── games.xml             Game catalog manifest (20 games)
-├── project.yml           XcodeGen project definition
-├── PRIVACY.md            Privacy policy
-└── LICENSE               GPL-3.0
-```
-
-## Game Catalog
-
-The built-in catalog includes freely distributable games:
-
-**Infocom Classics** (released as freeware)
-- Zork I: The Great Underground Empire (1980)
-- Zork II: The Wizard of Frobozz (1981)
-- Zork III: The Dungeon Master (1982)
-- Enchanter (1983)
-- Planetfall (1983)
-- Ballyhoo (1986)
-- Cutthroats (1984)
-
-**Community Favorites**
-- Adventure (Colossal Cave) — Will Crowther, Don Woods (1977)
-- Curses — Graham Nelson (1993)
-- Photopia — Adam Cadre (1998)
-- Spider and Web — Andrew Plotkin (1998)
-- Shade — Andrew Plotkin (2000)
-- 9:05 — Adam Cadre (2000)
-- The Dreamhold — Andrew Plotkin (2004)
-- Anchorhead — Michael Gentry (1998)
-- and more
-
-Games are hosted as GitHub release assets with SHA-256 checksums in `games.xml`.
+- [docs/development.md](docs/development.md): implementation status, running the tests, and the project structure.
+- [docs/game-catalog.md](docs/game-catalog.md): the games in the built-in catalog.
+- [docs/plan.md](docs/plan.md): the original project plan.
+- [docs/recognition-system.md](docs/recognition-system.md): the speech recognition pipeline.
+- [docs/voice-redesign.md](docs/voice-redesign.md): the voice system redesign.
 
 ## Related Projects
 
