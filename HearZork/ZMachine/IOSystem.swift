@@ -25,7 +25,7 @@ protocol IOSystem: AnyObject {
     /// Select the active window (0=lower, 1=upper).
     func setWindow(_ window: Int)
 
-    /// Erase a window (-1=both, -2=both and unsplit, 0=lower, 1=upper).
+    /// Erase a window (-1=both and unsplit, -2=both, 0=lower, 1=upper).
     func eraseWindow(_ window: Int)
 
     /// Set cursor position in the upper window.
@@ -50,6 +50,9 @@ protocol IOSystem: AnyObject {
 /// Minimal test harness that records output and provides scripted input.
 final class TestIO: IOSystem {
     var outputBuffer: String = ""
+    var transcript = ""
+    var onInputExhausted: (() -> Void)?
+    private var pendingKeys: ArraySlice<UInt8> = []
     var upperBuffer: String = ""
     var inputLines: [String] = []
     var inputChars: [UInt8] = []
@@ -61,6 +64,7 @@ final class TestIO: IOSystem {
     var upperLines = 0
 
     func print(_ text: String) {
+        transcript += text
         if currentWindow == 0 {
             outputBuffer += text
         } else {
@@ -69,21 +73,33 @@ final class TestIO: IOSystem {
     }
 
     func printToUpper(_ text: String) {
+        transcript += text
         upperBuffer += text
     }
 
     func readLine(maxChars: Int) async -> String {
-        guard inputIndex < inputLines.count else { return "" }
+        pendingKeys = []
+        guard inputIndex < inputLines.count else {
+            onInputExhausted?()
+            return ""
+        }
         let line = inputLines[inputIndex]
         inputIndex += 1
         return String(line.prefix(maxChars)).lowercased()
     }
 
     func readChar() async -> UInt8 {
-        guard charIndex < inputChars.count else { return 13 }
-        let ch = inputChars[charIndex]
-        charIndex += 1
-        return ch
+        if charIndex < inputChars.count {
+            defer { charIndex += 1 }
+            return inputChars[charIndex]
+        }
+        if let key = pendingKeys.popFirst() { return key }
+        let line = await readLine(maxChars: 255)
+        if ["", "enter", "return"].contains(line) { return 13 }
+        // ZWalker replays a single key as is. A word includes a final Return.
+        let keys = Array(line.utf8)
+        if keys.count > 1 { pendingKeys = (keys + [13]).dropFirst() }
+        return keys[0]
     }
 
     func showStatusBar(location: String, rightSide: String) {

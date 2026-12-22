@@ -11,8 +11,8 @@ final class GameViewModel: IOSystem, @unchecked Sendable {
     var outputLines: [OutputLine] = []
     var statusLeft: String = ""
     var statusRight: String = ""
-    var isWaitingForInput = false
-    var isWaitingForChar = false
+    var isWaitingForInput: Bool { inputContinuation != nil }
+    var isWaitingForChar: Bool { charContinuation != nil }
     var isRunning = false
     var gameName: String = ""
     /// Game-text size. Defaults large (28pt) for low-vision readers and persists
@@ -30,19 +30,22 @@ final class GameViewModel: IOSystem, @unchecked Sendable {
     // Voice state
     var voiceMode = false
     var showConsole = true
-    var speechInput = SpeechInput()
-    var speechOutput = SpeechOutput()
-    private var voiceCoordinator: VoiceCoordinator?
-
-    // MARK: - Internal state
-
-    private var processor: Processor?
+    var speechInput: SpeechInput { voice.speechInput }
+    var speechOutput: SpeechOutput { voice.speechOutput }
+    var onReturnToLibrary: (() -> Void)?
+    private let voice: VoiceCoordinator
+    private let channel: any VoiceChannel
+    private var turnTask: Task<Void, Never>?
+    private var vocabulary: [String] = []
+    private var version = 3
+    private var narration = ""
+    private var lastResponse = ""
+    private nonisolated let updates = ScreenUpdates()
     private var inputContinuation: CheckedContinuation<String, Never>?
     private var charContinuation: CheckedContinuation<UInt8, Never>?
     private var currentWindow: Int = 0
     private var pendingText: String = ""
     private var gameTask: Task<Void, Never>?
-    private var lastSpokenOutputCount: Int = 0
 
     struct OutputLine: Identifiable {
         let id = UUID()
@@ -56,293 +59,292 @@ final class GameViewModel: IOSystem, @unchecked Sendable {
 
     // MARK: - Game lifecycle
 
+    init(voice: VoiceCoordinator, channel: (any VoiceChannel)? = nil) {
+        self.voice = voice
+        self.channel = channel ?? voice
+    }
+
     func loadGame(from url: URL) throws {
-        let data = try Data(contentsOf: url)
-        let memory = try Memory(storyData: data)
-        _ = Header(memory)
+        let memory = try Memory(storyData: Data(contentsOf: url))
         gameName = url.deletingPathExtension().lastPathComponent
-        outputLines = []
-        statusLeft = ""
-        statusRight = ""
-        upperWindowLines = 0
-        lastSpokenOutputCount = 0
+        let processor = Processor(memory: memory, io: self)
+        vocabulary = processor.dictionary.allWords(decoder: processor.textDecoder)
+        version = memory.version
+        if voiceMode { configureVocabulary() }
         isRunning = true
-
-        let proc = Processor(memory: memory, io: self)
-        self.processor = proc
-
-        // Populate voice vocabulary from game dictionary (version drives the
-        // truncation length used for matching).
-        let words = proc.dictionary.allWords(decoder: proc.textDecoder)
-        speechInput.gameVersion = memory.version
-        speechInput.gameVocabulary = words
-
         gameTask = Task { [weak self] in
-            await proc.start()
-            await MainActor.run {
-                self?.isRunning = false
-                self?.flushPendingText()
-            }
+            await processor.start()
+            guard !Task.isCancelled, let self else { return }
+            flushOutput()
+            isRunning = false
+            gameTask = nil
+            if voiceMode { startTurn() }
         }
     }
 
     func stopGame() {
-        processor?.running = false
         gameTask?.cancel()
         gameTask = nil
         isRunning = false
-        speechInput.stopListening()
-        speechOutput.stop()
         voiceMode = false
-        // Resume any waiting continuations
+        cancelTurn()
         inputContinuation?.resume(returning: "")
         inputContinuation = nil
         charContinuation?.resume(returning: 13)
         charContinuation = nil
     }
 
-    /// Called by the UI when the user submits text input.
     func submitInput(_ text: String) {
-        guard isWaitingForInput else { return }
-        isWaitingForInput = false
-        // Echo input
+        guard let inputContinuation else { return }
+        self.inputContinuation = nil
+        cancelTurn()
         appendOutput(text + "\n")
-        inputContinuation?.resume(returning: text.lowercased())
-        inputContinuation = nil
+        inputContinuation.resume(returning: text.lowercased())
     }
 
-    /// Called by the UI when the user presses a key (for read_char).
     func submitChar(_ char: UInt8) {
-        guard isWaitingForChar else { return }
-        isWaitingForChar = false
-        charContinuation?.resume(returning: char)
-        charContinuation = nil
+        guard let charContinuation else { return }
+        self.charContinuation = nil
+        cancelTurn()
+        charContinuation.resume(returning: char)
     }
 
     // MARK: - Voice mode
 
-    /// Enable or disable voice mode. Requests authorization on first enable.
-    /// When a coordinator is provided, shares its speech engines so voice
-    /// persists seamlessly between library and game.
-    func setVoiceMode(_ enabled: Bool, coordinator: VoiceCoordinator? = nil) async {
-        if let coord = coordinator {
-            voiceCoordinator = coord
-            speechInput = coord.speechInput
-            speechOutput = coord.speechOutput
-            // Re-apply this game's vocabulary to the now-shared recogniser.
-            speechInput.gameVersion = processor?.version ?? 3
-            speechInput.gameVocabulary = dictionaryWords()
+    func setVoiceMode(_ enabled: Bool) async {
+        cancelTurn()
+        if enabled {
+            guard await voice.enableVoice(), !Task.isCancelled else { return }
+            voiceMode = true
+            configureVocabulary()
+            if isWaitingForInput || isWaitingForChar || (!isRunning && !gameName.isEmpty) {
+                startTurn()
+            }
+        } else {
+            voiceMode = false
+            showConsole = true
+            voice.disableVoice()
         }
-        if enabled && !speechInput.isAuthorized {
-            let authorized = await speechInput.requestAuthorization()
-            guard authorized else { return }
-        }
-        voiceMode = enabled
-        voiceCoordinator?.voiceEnabled = enabled
     }
 
-    /// Start voice listening and submit the result as game input.
-    func listenForInput() async {
-        guard voiceMode, isWaitingForInput else { return }
-        // No mic-muting or sleeps: echo cancellation (AudioGraph) keeps the
-        // recogniser from hearing our own TTS, so we can listen immediately.
-        var attempts = 0
-        while isWaitingForInput && attempts < 3 {
-            attempts += 1
-            let raw = await speechInput.listen()
-            let corrected = speechInput.correctWithVocabulary(raw)
-            if corrected.isEmpty {
-                await speechOutput.speakAndWait("I didn't catch that.")
+    private func configureVocabulary() {
+        guard speechInput.isAuthorized else { return }
+        speechInput.hints = ["voice help", "repeat", "voice status", "back to library", "enter", "space"]
+        speechInput.setVocabulary(vocabulary, version: version)
+    }
+
+    private func cancelTurn() {
+        guard let turnTask else { return }
+        turnTask.cancel()
+        self.turnTask = nil
+        channel.cancelTurn()
+    }
+
+    /// Skip narration without a second task or a second microphone request.
+    func skipNarration() {
+        if speechOutput.isSpeaking { speechOutput.stop() }
+    }
+
+    private var upperText: String {
+        upperWindowContent.map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.joined(separator: ". ")
+    }
+
+    private func startTurn() {
+        guard voiceMode, turnTask == nil else { return }
+        turnTask = Task { [weak self] in await self?.runTurn() }
+    }
+
+    private func runTurn() async {
+        var prompt = lastResponse
+        if isWaitingForChar {
+            prompt = [upperText, prompt, "Say a key, such as space, enter, or a letter."]
+                .filter { !$0.isEmpty }.joined(separator: ". ")
+        } else if !isRunning {
+            prompt += " Game over. Say repeat or back to library."
+        }
+        let repeatText = prompt
+        var confirmExit = false
+        while !Task.isCancelled && voiceMode {
+            guard let command = await channel.nextCommand(after: prompt) else {
+                if !Task.isCancelled {
+                    voiceMode = false
+                    showConsole = true
+                    turnTask = nil
+                }
+                return
+            }
+            prompt = ""
+            if confirmExit {
+                if command == "yes" {
+                    stopGame()
+                    onReturnToLibrary?()
+                    return
+                }
+                confirmExit = false
+                prompt = "Continue the game."
                 continue
             }
-            if handleMetaCommand(corrected) { return }
-            submitInput(corrected)
-            return
-        }
-    }
-
-    /// Speak new output lines that haven't been spoken yet.
-    /// Stops mic input during speech to prevent echo on macOS.
-    func speakNewOutput() async {
-        guard voiceMode, speechOutput.isEnabled else { return }
-        let lines = outputLines
-        guard lines.count > lastSpokenOutputCount else { return }
-        let newLines = lines[lastSpokenOutputCount...]
-        lastSpokenOutputCount = lines.count
-        let text = newLines.map(\.text).joined(separator: " ")
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        // TTS renders through the echo-cancelled engine; no muting/sleep needed.
-        await speechOutput.speakAndWait(trimmed)
-    }
-
-    /// Handle meta voice commands (save, restore, repeat, etc.).
-    /// Returns true if the command was handled as a meta command.
-    private func handleMetaCommand(_ text: String) -> Bool {
-        let lower = text.lowercased().trimmingCharacters(in: .whitespaces)
-        switch lower {
-        case "repeat", "say again", "read again":
-            Task {
-                let lines = outputLines
-                let text = lines.suffix(5).map(\.text).joined(separator: " ")
-                await speechOutput.speakAndWait(text)
-                await listenForInput()
+            switch command {
+            case "back to library", "return to library":
+                if !isRunning {
+                    stopGame()
+                    onReturnToLibrary?()
+                    return
+                }
+                confirmExit = true
+                prompt = "Leave the game and lose progress? Say yes to leave, or no to continue."
+            case "voice off", "stop voice":
+                await setVoiceMode(false)
+                return
+            case "speech on":
+                speechOutput.isEnabled = true
+                prompt = repeatText
+            case "voice help":
+                prompt = "Say repeat, voice status, faster, slower, louder, quieter, or back to library. Say game command before a reserved command."
+            case "repeat", "say again", "read again":
+                prompt = repeatText.isEmpty ? "No new text." : repeatText
+            case "voice status":
+                prompt = [statusLeft, statusRight, upperText].filter { !$0.isEmpty }.joined(separator: ". ")
+                if prompt.isEmpty { prompt = "No status." }
+            case "louder", "volume up": speechOutput.volume = min(speechOutput.volume + 0.2, 1)
+            case "quieter", "volume down": speechOutput.volume = max(speechOutput.volume - 0.2, 0.1)
+            case "faster": speechOutput.increaseRate()
+            case "slower": speechOutput.decreaseRate()
+            case "show console", "show text": showConsole = true
+            case "hide console", "hide text":
+                speechOutput.isEnabled = true
+                showConsole = false
+            case "bigger text", "bigger font": fontSize = min(fontSize + 4, 72)
+            case "smaller text", "smaller font": fontSize = max(fontSize - 4, 12)
+            case "stop talking", "shut up", "silence": break
+            default:
+                if isWaitingForChar {
+                    guard let key = VoiceCommand.key(command) else {
+                        prompt = "Say one key. For example, say space, enter, yes, no, or letter A."
+                        continue
+                    }
+                    submitChar(key)
+                    return
+                }
+                guard isWaitingForInput else {
+                    prompt = "Game over. Say repeat or back to library."
+                    continue
+                }
+                if command.hasPrefix("game command ") {
+                    submitInput(String(command.dropFirst("game command ".count)))
+                } else {
+                    submitInput(["enter", "return"].contains(command) ? "" : command)
+                }
+                return
             }
-            return true
-        case "louder", "volume up":
-            speechOutput.volume = min(speechOutput.volume + 0.2, 1.0)
-            Task { await listenForInput() }
-            return true
-        case "quieter", "volume down":
-            speechOutput.volume = max(speechOutput.volume - 0.2, 0.1)
-            Task { await listenForInput() }
-            return true
-        case "faster":
-            speechOutput.increaseRate()
-            Task { await listenForInput() }
-            return true
-        case "slower":
-            speechOutput.decreaseRate()
-            Task { await listenForInput() }
-            return true
-        case "stop talking", "shut up", "silence":
-            speechOutput.stop()
-            Task { await listenForInput() }
-            return true
-        case "show console", "show text":
-            showConsole = true
-            Task { await listenForInput() }
-            return true
-        case "hide console", "hide text":
-            showConsole = false
-            Task { await listenForInput() }
-            return true
-        case "bigger text", "bigger font":
-            fontSize = min(fontSize + 4, 72)
-            Task { await listenForInput() }
-            return true
-        case "smaller text", "smaller font":
-            fontSize = max(fontSize - 4, 12)
-            Task { await listenForInput() }
-            return true
-        default:
-            return false
         }
     }
 
     // MARK: - IOSystem implementation
 
+    /// Apply all output in interpreter order before the prompt becomes visible.
+    private func flushOutput() {
+        for update in updates.take() { update(self) }
+        flushPendingText()
+        lastResponse = narration.replacingOccurrences(of: ">", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        narration = ""
+    }
+
     nonisolated func print(_ text: String) {
-        Task { @MainActor in
-            if self.currentWindow == 0 {
-                self.pendingText += text
-                // Flush on newlines for responsiveness
-                if text.contains("\n") {
-                    self.flushPendingText()
-                }
+        updates.append { view in
+            if view.currentWindow == 0 {
+                view.pendingText += text
+                view.narration += text
             } else {
-                self.writeToUpperWindow(text)
+                view.writeToUpperWindow(text)
             }
         }
     }
 
     nonisolated func printToUpper(_ text: String) {
-        Task { @MainActor in
-            self.writeToUpperWindow(text)
+        updates.append { $0.writeToUpperWindow(text) }
+    }
+
+    func readLine(maxChars: Int) async -> String {
+        guard !Task.isCancelled else { return "" }
+        flushOutput()
+        return await withCheckedContinuation { continuation in
+            inputContinuation = continuation
+            startTurn()
         }
     }
 
-    nonisolated func readLine(maxChars: Int) async -> String {
-        await MainActor.run {
-            self.flushPendingText()
-            self.isWaitingForInput = true
-        }
-        // In voice mode: speak new output then listen
-        let isVoice = await MainActor.run { self.voiceMode }
-        if isVoice {
-            Task { @MainActor in
-                await self.speakNewOutput()
-                await self.listenForInput()
-            }
-        }
+    func readChar() async -> UInt8 {
+        guard !Task.isCancelled else { return 13 }
+        flushOutput()
         return await withCheckedContinuation { continuation in
-            Task { @MainActor in
-                self.inputContinuation = continuation
-            }
-        }
-    }
-
-    nonisolated func readChar() async -> UInt8 {
-        await MainActor.run {
-            self.flushPendingText()
-            self.isWaitingForChar = true
-        }
-        return await withCheckedContinuation { continuation in
-            Task { @MainActor in
-                self.charContinuation = continuation
-            }
+            charContinuation = continuation
+            startTurn()
         }
     }
 
     nonisolated func showStatusBar(location: String, rightSide: String) {
-        Task { @MainActor in
-            self.statusLeft = location
-            self.statusRight = rightSide
+        updates.append { view in
+            view.statusLeft = location
+            view.statusRight = rightSide
         }
     }
 
     nonisolated func splitWindow(lines: Int) {
-        Task { @MainActor in
-            self.upperWindowLines = lines
+        updates.append { view in
+            view.upperWindowLines = lines
             // Initialize upper window grid
             if lines > 0 {
                 let cols = 80
-                self.upperWindowContent = Array(repeating: Array(repeating: Character(" "), count: cols), count: lines)
+                view.upperWindowContent = Array(repeating: Array(repeating: Character(" "), count: cols), count: lines)
             } else {
-                self.upperWindowContent = []
+                view.upperWindowContent = []
             }
-            self.upperCursorLine = 0
-            self.upperCursorCol = 0
+            view.upperCursorLine = 0
+            view.upperCursorCol = 0
         }
     }
 
     nonisolated func setWindow(_ window: Int) {
-        Task { @MainActor in
-            if self.currentWindow == 0 {
-                self.flushPendingText()
+        updates.append { view in
+            if view.currentWindow == 0 {
+                view.flushPendingText()
             }
-            self.currentWindow = window
+            view.currentWindow = window
             if window == 1 {
-                self.upperCursorLine = 0
-                self.upperCursorCol = 0
+                view.upperCursorLine = 0
+                view.upperCursorCol = 0
             }
         }
     }
 
     nonisolated func eraseWindow(_ window: Int) {
-        Task { @MainActor in
+        updates.append { view in
             if window == -1 || window == -2 || window == 0 {
-                self.outputLines = []
-                self.pendingText = ""
+                view.outputLines = []
+                view.pendingText = ""
             }
             if window == -1 || window == -2 || window == 1 {
-                for row in 0..<self.upperWindowContent.count {
-                    for col in 0..<self.upperWindowContent[row].count {
-                        self.upperWindowContent[row][col] = " "
+                for row in 0..<view.upperWindowContent.count {
+                    for col in 0..<view.upperWindowContent[row].count {
+                        view.upperWindowContent[row][col] = " "
                     }
                 }
             }
-            if window == -2 {
-                self.upperWindowLines = 0
-                self.upperWindowContent = []
+            if window == -1 {
+                view.currentWindow = 0
+                view.upperWindowLines = 0
+                view.upperWindowContent = []
             }
         }
     }
 
     nonisolated func setCursor(line: Int, column: Int) {
-        Task { @MainActor in
-            self.upperCursorLine = max(0, line - 1)
-            self.upperCursorCol = max(0, column - 1)
+        updates.append { view in
+            view.upperCursorLine = max(0, line - 1)
+            view.upperCursorCol = max(0, column - 1)
         }
     }
 
@@ -356,8 +358,8 @@ final class GameViewModel: IOSystem, @unchecked Sendable {
 
     nonisolated func setBufferMode(_ flag: Bool) {
         if !flag {
-            Task { @MainActor in
-                self.flushPendingText()
+            updates.append { view in
+                view.flushPendingText()
             }
         }
     }
@@ -398,21 +400,33 @@ final class GameViewModel: IOSystem, @unchecked Sendable {
     private func writeToUpperWindow(_ text: String) {
         for ch in text {
             guard upperCursorLine < upperWindowContent.count else { break }
-            guard upperCursorCol < upperWindowContent[upperCursorLine].count else {
+            if ch == "\n" || upperCursorCol >= upperWindowContent[upperCursorLine].count {
                 upperCursorLine += 1
                 upperCursorCol = 0
                 guard upperCursorLine < upperWindowContent.count else { break }
-                continue
+                if ch == "\n" { continue }
             }
             upperWindowContent[upperCursorLine][upperCursorCol] = ch
             upperCursorCol += 1
         }
     }
 
-    /// Get the dictionary words for voice recognition vocabulary.
-    func dictionaryWords() -> [String] {
-        guard let proc = processor else { return [] }
-        return proc.dictionary.allWords(decoder: proc.textDecoder)
+}
+
+/// The interpreter writes on a worker thread. The main actor drains each batch.
+private final class ScreenUpdates: @unchecked Sendable {
+    typealias Update = @MainActor @Sendable (GameViewModel) -> Void
+    private let lock = NSLock()
+    private var pending: [Update] = []
+
+    func append(_ update: @escaping Update) {
+        lock.withLock { pending.append(update) }
     }
 
+    func take() -> [Update] {
+        lock.withLock {
+            defer { pending = [] }
+            return pending
+        }
+    }
 }

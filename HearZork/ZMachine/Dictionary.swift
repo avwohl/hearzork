@@ -26,7 +26,7 @@ final class Dictionary {
         let metaBase = dictionaryBase + 1 + sepCount
         self.entryLength = Int(memory.readByte(metaBase))
         let rawCount = Int16(bitPattern: memory.readWord(metaBase + 1))
-        self.entryCount = Int(abs(rawCount))
+        self.entryCount = abs(Int(rawCount))
         self.entriesBase = metaBase + 3
         self.encodedWordLength = version <= 3 ? 4 : 6
     }

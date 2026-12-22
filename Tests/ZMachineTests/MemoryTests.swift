@@ -99,4 +99,60 @@ final class MemoryTests: XCTestCase {
         data[0x0E] = 0x00; data[0x0F] = 0x40
         XCTAssertThrowsError(try Memory(storyData: data))
     }
+
+    func testUnsignedArrayAddressesWrapAt64K() async throws {
+        var story = Data(repeating: 0, count: 65536)
+        story[0] = 5
+        story[6] = 0
+        story[7] = 64
+        story[12] = 1
+        story[14] = 255
+        story[15] = 255
+        let code: [UInt8] = [
+            0xe2, 0x47, 0, 0x85, 0x22, 42,    // storeb 0 $8522 42
+            0xd0, 0x4f, 0, 0x85, 0x22, 16,    // loadb 0 $8522 -> global 0
+            0xe1, 0x13, 0xff, 0xfe, 2, 0x12, 0x34, // storew $fffe 2 $1234
+            0xcf, 0x1f, 0xff, 0xfe, 2, 17,    // loadw $fffe 2 -> global 1
+            0xba
+        ]
+        story.replaceSubrange(64..<(64 + code.count), with: code)
+        let memory = try Memory(storyData: story)
+        await Processor(memory: memory, io: TestIO()).start()
+        XCTAssertEqual(memory.readByte(0x8522), 42)
+        XCTAssertEqual(memory.readWord(256), 42)
+        XCTAssertEqual(memory.readWord(2), 0x1234)
+        XCTAssertEqual(memory.readWord(258), 0x1234)
+    }
+
+    func testBlorbPaddingAndTruncation() throws {
+        var payload = Data(repeating: 0, count: 64)
+        payload[0] = 5
+        var archive = Data("FORM".utf8) + Data([0, 0, 0, 86]) + Data("IFRS".utf8)
+        archive += Data("JUNK".utf8) + Data([0, 0, 0, 1, 42, 0])
+        archive += Data("ZCOD".utf8) + Data([0, 0, 0, 64]) + payload
+        let memory = try Memory(storyData: archive)
+        XCTAssertEqual(memory.bytes, Array(payload))
+        XCTAssertThrowsError(try Memory(storyData: archive.dropLast()))
+        archive[26] = 255
+        XCTAssertThrowsError(try Memory(storyData: archive))
+    }
+
+    func testUnterminatedTextStopsAtEndOfMemory() throws {
+        var story = Data(repeating: 0, count: 64)
+        story[0] = 5
+        let decoder = TextDecoder(memory: try Memory(storyData: story))
+        XCTAssertEqual(decoder.decode(at: 62).1, 2)
+        XCTAssertEqual(decoder.decode(at: 64).1, 0)
+    }
+
+    func testReplayKeyStreamStopsAtNextLine() async {
+        let io = TestIO()
+        io.inputLines = ["x", "go", "return", "north", "east"]
+        for expected: UInt8 in [120, 103, 111, 13, 13, 110] {
+            let key = await io.readChar()
+            XCTAssertEqual(key, expected)
+        }
+        let line = await io.readLine(maxChars: 10)
+        XCTAssertEqual(line, "east")
+    }
 }

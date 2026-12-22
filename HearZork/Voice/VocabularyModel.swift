@@ -1,16 +1,11 @@
 @preconcurrency import Speech
 import Foundation
+import CryptoKit
 
-/// Turns a game's Z-machine dictionary into recognition biasing: an on-device
-/// custom language model (iOS 17+) plus a contextual-strings fallback, and a
-/// truncation-aware matcher.
-///
-/// Truncation is handled in the parser, never the recognizer (the Z-machine
-/// only matches the first 6 (V1-3) / 9 (V4+) Z-characters of each word, and it
-/// truncates typed/recognized input itself at lookup). So we recognise full
-/// words and pass them straight through; we only use truncation to test whether
-/// a recognised token is in-vocabulary.
-final class VocabularyModel: @unchecked Sendable {
+/// Use the game dictionary for on-device speech recognition.
+/// The parser truncates words to six or nine Z-characters at lookup.
+@MainActor
+final class VocabularyModel {
     let words: [String]
     let version: Int
     private let wordSet: Set<String>
@@ -18,16 +13,17 @@ final class VocabularyModel: @unchecked Sendable {
     /// Up to ~100 of the most unusual words, for the no-custom-LM fallback.
     let contextualStrings: [String]
 
-    /// Prepared custom-LM configuration (iOS 17+), once built. Stored as Any to
-    /// keep the type out of pre-iOS-17 paths.
-    private var preparedConfiguration: Any?
+    /// Use the model only after preparation succeeds.
+    private var preparedConfiguration: SFSpeechLanguageModel.Configuration?
     private let identifier: String
 
     var significantChars: Int { version <= 3 ? 6 : 9 }
 
     init(words rawWords: [String], version: Int, identifier: String = "com.awohl.hearzork.game") {
         self.version = version
-        self.identifier = identifier
+        // Different games must not share the same cached language model.
+        let digest = SHA256.hash(data: Data(rawWords.joined(separator: "\0").utf8))
+        self.identifier = identifier + "." + digest.map { String(format: "%02x", $0) }.joined()
         // Clean: lowercase, drop empties and pure separators/punctuation.
         let cleaned = rawWords
             .map { $0.lowercased().trimmingCharacters(in: .whitespaces) }
@@ -57,16 +53,9 @@ final class VocabularyModel: @unchecked Sendable {
         return words.contains { truncated($0) == t }
     }
 
-    /// Default policy: pass the recognised phrase straight through (the parser
-    /// truncates at lookup). Callers may use `contains` to score alternatives.
-    func canonicalize(_ phrase: String) -> String {
-        phrase.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     // MARK: - Custom language model
 
-    /// Build + prepare the on-device custom LM off the main thread. Best-effort:
-    /// on any failure we silently fall back to contextualStrings.
+    /// Keep contextual hints available until the on-device model is ready.
     func prepareLanguageModel() async {
         guard #available(iOS 17.0, macOS 14.0, *), !words.isEmpty else { return }
         do {
@@ -80,13 +69,15 @@ final class VocabularyModel: @unchecked Sendable {
                 }
             }
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            let assetURL = caches.appendingPathComponent("hz-lm-\(abs(identifier.hashValue)).bin")
+            let assetURL = caches.appendingPathComponent("hz-lm-\(identifier).bin")
             try await data.export(to: assetURL)
 
-            let lmURL = caches.appendingPathComponent("hz-lm-\(abs(identifier.hashValue)).prepared")
+            try Task.checkCancellation()
+            let lmURL = caches.appendingPathComponent("hz-lm-\(identifier).prepared")
             let config = SFSpeechLanguageModel.Configuration(languageModel: lmURL)
             try await SFSpeechLanguageModel.prepareCustomLanguageModel(
                 for: assetURL, clientIdentifier: identifier, configuration: config)
+            try Task.checkCancellation()
             self.preparedConfiguration = config
         } catch {
             self.preparedConfiguration = nil
@@ -95,13 +86,11 @@ final class VocabularyModel: @unchecked Sendable {
 
     /// Apply biasing to a recognition request: the custom LM if prepared,
     /// otherwise the contextual-strings fallback.
-    func apply(to request: SFSpeechRecognitionRequest, onDeviceAvailable: Bool) {
-        if onDeviceAvailable, #available(iOS 17.0, macOS 14.0, *),
-           let config = preparedConfiguration as? SFSpeechLanguageModel.Configuration {
-            request.requiresOnDeviceRecognition = true
-            request.customizedLanguageModel = config
+    func apply(to request: SFSpeechRecognitionRequest) {
+        if let preparedConfiguration {
+            request.customizedLanguageModel = preparedConfiguration
         } else {
-            request.contextualStrings = contextualStrings
+            request.contextualStrings = Array((request.contextualStrings + contextualStrings).prefix(100))
         }
     }
 }

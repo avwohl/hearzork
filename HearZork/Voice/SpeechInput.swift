@@ -1,183 +1,177 @@
 import AVFoundation
 @preconcurrency import Speech
 
-/// Speech recognition over the shared, persistent AudioGraph.
-///
-/// Unlike the old implementation, the audio engine and mic tap are never torn
-/// down per listen cycle (that clipped the first word of every command). Each
-/// `listen()` simply attaches a fresh recognition request to the always-running
-/// engine, biases it with the game's custom language model on-device, and
-/// detaches when done. Acoustic echo cancellation (in AudioGraph) means there is
-/// nothing to mute and no sleeps to time.
-///
-/// Public surface (isListening / partialResult / errorMessage / isAuthorized /
-/// gameVocabulary / requestAuthorization / listen / stopListening) is unchanged
-/// so the UI keeps binding to it.
+/// Only the active request can submit a command or disconnect the microphone.
 @MainActor
 @Observable
-final class SpeechInput: @unchecked Sendable {
-    @ObservationIgnored nonisolated(unsafe) private let recognizer: SFSpeechRecognizer
-    @ObservationIgnored nonisolated(unsafe) private var request: SFSpeechAudioBufferRecognitionRequest?
-    @ObservationIgnored nonisolated(unsafe) private var task: SFSpeechRecognitionTask?
-
-    /// Shared engine. Set by VoiceCoordinator (on the main actor); read from
-    /// the nonisolated stop path too.
-    @ObservationIgnored nonisolated(unsafe) weak var audio: AudioGraph?
-
-    private let lock = NSLock()
-    @ObservationIgnored nonisolated(unsafe) private var _continuation: CheckedContinuation<String, Never>?
-    @ObservationIgnored nonisolated(unsafe) private var _completed = false
-    @ObservationIgnored nonisolated(unsafe) private var _lastPartial = ""
-
-    var isListening = false
-    var isAuthorized = false
-    var partialResult = ""
-    var errorMessage: String?
-
-    /// Setting the vocabulary (re)builds the custom language model off-thread.
+final class SpeechInput {
+    private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    @ObservationIgnored weak var audio: AudioGraph?
+    @ObservationIgnored private var request: SFSpeechAudioBufferRecognitionRequest?
+    @ObservationIgnored private var task: SFSpeechRecognitionTask?
+    @ObservationIgnored private var continuation: CheckedContinuation<String?, Never>?
+    @ObservationIgnored private var deadline: Task<Void, Never>?
+    @ObservationIgnored private var endpoint: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var vocab: VocabularyModel?
-    var gameVocabulary: [String] = [] {
-        didSet { rebuildVocabulary(gameVocabulary) }
-    }
+    @ObservationIgnored private var preparation: Task<Void, Never>?
 
-    /// Version drives the truncation length for matching (set with the vocab).
-    @ObservationIgnored var gameVersion: Int = 3
+    private(set) var isListening = false
+    private(set) var isAuthorized = false
+    private(set) var partialResult = ""
+    var errorMessage: String?
+    var hints: [String] = []
 
-    init() {
-        self.recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))!
-    }
-
-    private func rebuildVocabulary(_ words: [String]) {
-        guard !words.isEmpty else { vocab = nil; return }
-        let model = VocabularyModel(words: words, version: gameVersion)
+    func setVocabulary(_ words: [String], version: Int = 3) {
+        preparation?.cancel()
+        vocab = nil
+        guard !words.isEmpty else { return }
+        let model = VocabularyModel(words: words, version: version)
         vocab = model
-        Task.detached { await model.prepareLanguageModel() }
+        preparation = Task { await model.prepareLanguageModel() }
     }
-
-    // MARK: - Authorization
 
     func requestAuthorization() async -> Bool {
+        errorMessage = nil
         #if os(iOS)
-        // Audio session is configured by AudioGraph; just request permissions.
-        let micGranted = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-            AVAudioApplication.requestRecordPermission { c.resume(returning: $0) }
-        }
-        guard micGranted else { errorMessage = "Microphone access not granted"; return false }
-        #elseif os(macOS)
+        let micGranted = await AVAudioApplication.requestRecordPermission()
+        #else
         let micGranted = await AVCaptureDevice.requestAccess(for: .audio)
-        guard micGranted else { errorMessage = "Microphone access not granted"; return false }
         #endif
-
-        let status = await withCheckedContinuation { (c: CheckedContinuation<SFSpeechRecognizerAuthorizationStatus, Never>) in
-            SFSpeechRecognizer.requestAuthorization { @Sendable s in c.resume(returning: s) }
+        guard micGranted else {
+            errorMessage = "Allow microphone access in Settings."
+            return false
         }
-        guard status == .authorized else { errorMessage = "Speech recognition not authorized"; return false }
+        let status = await withCheckedContinuation { continuation in
+            SFSpeechRecognizer.requestAuthorization { @Sendable status in
+                continuation.resume(returning: status)
+            }
+        }
+        guard status == .authorized else {
+            errorMessage = "Allow speech recognition in Settings."
+            return false
+        }
         isAuthorized = true
         return true
     }
 
-    // MARK: - Listen
-
-    /// Listen for one spoken command and return it (lowercased, vocab-canonicalised).
-    func listen() async -> String {
-        guard isAuthorized, !isListening, let audio else { return "" }
-        guard recognizer.isAvailable else {
-            #if os(macOS)
-            errorMessage = "Speech not available. Enable Dictation in System Settings."
-            #else
-            errorMessage = "Speech recognition not available"
-            #endif
-            return ""
+    func prepare() -> Bool {
+        guard isAuthorized, let recognizer, recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+            errorMessage = "On-device English speech recognition is unavailable."
+            return false
         }
-        do { try audio.configureIfNeeded() }
-        catch { errorMessage = "Audio engine failed: \(error.localizedDescription)"; return "" }
+        guard let audio else { return false }
+        do {
+            try audio.configureIfNeeded()
+            errorMessage = nil
+            return true
+        } catch {
+            errorMessage = "Cannot start audio. Check the microphone and try again."
+            return false
+        }
+    }
 
-        isListening = true
-        partialResult = ""
-        errorMessage = nil
-        _lastPartial = ""
-
+    /// An empty result means silence. Cancellation or failure returns nil.
+    func listen(onReady: (() -> Void)? = nil) async -> String? {
+        guard !Task.isCancelled, continuation == nil, prepare(), let recognizer, let audio else { return nil }
         let req = SFSpeechAudioBufferRecognitionRequest()
+        req.requiresOnDeviceRecognition = true
         req.shouldReportPartialResults = true
         req.addsPunctuation = false
-        vocab?.apply(to: req, onDeviceAvailable: recognizer.supportsOnDeviceRecognition)
-        self.request = req
-
-        // Feed the persistent tap's buffers into this request.
-        audio.micSink = { [weak req] buffer in req?.append(buffer) }
-
-        let raw = await withCheckedContinuation { (cont: CheckedContinuation<String, Never>) in
-            lock.lock(); _continuation = cont; _completed = false; lock.unlock()
-
-            task = recognizer.recognitionTask(with: req) { [weak self] result, error in
-                guard let self else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
-                    self._lastPartial = text
-                    Task { @MainActor in self.partialResult = text }
-                    if result.isFinal { self.complete(with: text) }
-                }
-                if let error {
-                    let ns = error as NSError
-                    let routine = ns.domain == "kAFAssistantErrorDomain"
-                        || (ns.domain == NSURLErrorDomain && ns.code == -999)
-                    if !routine { Task { @MainActor in self.errorMessage = error.localizedDescription } }
-                    self.complete(with: self._lastPartial)
-                }
-            }
-
-            // Endpointing: end the audio after ~0.9s of silence following speech,
-            // with a 15s overall cap. The recogniser then delivers isFinal.
-            DispatchQueue.global().async { [weak self] in
-                guard let self else { return }
-                var elapsed = 0.0, silence = 0.0, last = ""
-                while !self._completed && elapsed < 15 {
-                    Thread.sleep(forTimeInterval: 0.1); elapsed += 0.1
-                    let cur = self._lastPartial
-                    if cur != last { last = cur; silence = 0 }
-                    else if !cur.isEmpty {
-                        silence += 0.1
-                        if silence >= 0.9 { self.request?.endAudio(); break }
+        req.taskHint = .dictation
+        req.contextualStrings = Array(hints.prefix(100))
+        vocab?.apply(to: req)
+        generation += 1
+        let id = generation
+        partialResult = ""
+        request = req
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                self.continuation = continuation
+                task = recognizer.recognitionTask(with: req) { @Sendable [weak self] result, error in
+                    let text = result?.bestTranscription.formattedString
+                    let final = result?.isFinal == true
+                    let failure = error as NSError?
+                    DispatchQueue.main.async {
+                        self?.receive(text, final: final, error: failure, id: id)
                     }
                 }
-                if !self._completed && elapsed >= 15 { self.request?.endAudio() }
+                audio.microphone.connect { [weak req] buffer in req?.append(buffer) }
+                isListening = true
+                if let onReady { onReady() } else { audio.readyTone() }
+                setDeadline(.seconds(30), id: id)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.finish(nil, id: id) }
+        }
+    }
+
+    private func setDeadline(_ delay: Duration, id: Int) {
+        deadline?.cancel()
+        deadline = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.endAudio(id: id)
+        }
+    }
+
+    private func receive(_ text: String?, final: Bool, error: NSError?, id: Int) {
+        guard id == generation, continuation != nil else { return }
+        if let text, !text.isEmpty, text != partialResult {
+            // A player can start a sentence just before the idle timeout.
+            if partialResult.isEmpty && isListening { setDeadline(.seconds(15), id: id) }
+            partialResult = text
+            if isListening {
+                endpoint?.cancel()
+                endpoint = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(950))
+                    guard !Task.isCancelled else { return }
+                    self?.endAudio(id: id)
+                }
             }
         }
+        if final {
+            finish(text ?? "", id: id)
+        } else if let error {
+            if error.domain == "kAFAssistantErrorDomain" && error.code == 1110 {
+                finish("", id: id)
+            } else {
+                errorMessage = "Speech recognition stopped. Turn on voice mode to try again."
+                finish(nil, id: id)
+            }
+        }
+    }
 
-        // Detach from the engine (engine keeps running).
-        audio.micSink = nil
-        task?.cancel(); task = nil
-        request = nil
+    func endCapture() { endAudio(id: generation) }
+
+    private func endAudio(id: Int) {
+        guard id == generation, isListening else { return }
         isListening = false
-
-        let canon = vocab?.canonicalize(raw) ?? raw.lowercased()
-        return canon
-    }
-
-    private nonisolated func complete(with text: String) {
-        lock.lock()
-        guard !_completed, let cont = _continuation else { lock.unlock(); return }
-        _completed = true; _continuation = nil
-        lock.unlock()
-        cont.resume(returning: text)
-    }
-
-    /// Stop the current recognition (does not stop the shared engine).
-    func stopListening() {
-        stopListeningCore()
-        isListening = false
-    }
-
-    nonisolated func stopListeningCore() {
+        audio?.microphone.connect(nil)
         request?.endAudio()
-        task?.cancel()
-        complete(with: _lastPartial)
-        audio?.micSink = nil
+        // Some audio routes never deliver a final callback.
+        deadline?.cancel()
+        deadline = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard !Task.isCancelled, let self else { return }
+            self.finish(self.partialResult, id: id)
+        }
     }
 
-    // MARK: - Vocabulary correction (truncation-aware pass-through)
+    private func finish(_ text: String?, id: Int) {
+        guard id == generation, let continuation else { return }
+        self.continuation = nil
+        endpoint?.cancel()
+        deadline?.cancel()
+        audio?.microphone.connect(nil)
+        isListening = false
+        task?.cancel()
+        task = nil
+        request = nil
+        continuation.resume(returning: text)
+    }
 
-    func correctWithVocabulary(_ text: String) -> String {
-        vocab?.canonicalize(text) ?? text.lowercased()
+    func stopListening() {
+        finish(nil, id: generation)
     }
 }

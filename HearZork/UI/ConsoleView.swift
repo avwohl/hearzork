@@ -35,6 +35,7 @@ struct ConsoleView: View {
                         .padding(.vertical, 8)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .accessibilityHidden(vm.voiceMode && vm.speechOutput.isEnabled)
                     .onChange(of: vm.outputLines.count) {
                         if let last = vm.outputLines.last {
                             withAnimation(.easeOut(duration: 0.1)) {
@@ -51,16 +52,20 @@ struct ConsoleView: View {
             }
 
             // Input area
-            if vm.isWaitingForInput && vm.showConsole && !vm.voiceMode {
-                inputBar
-            } else if vm.isWaitingForInput && vm.voiceMode {
+            if let message = vm.speechInput.errorMessage, !vm.voiceMode {
+                Text(message).font(.callout)
+            }
+            if vm.voiceMode {
                 voiceInputBar
+            } else if vm.isWaitingForInput {
+                inputBar
             } else if vm.isWaitingForChar {
                 charPrompt
             }
         }
         .background(platformBackground)
         .accessibilityElement(children: .contain)
+        .accessibilityAction(.magicTap) { vm.skipNarration() }
     }
 
     // MARK: - Status bar
@@ -154,46 +159,39 @@ struct ConsoleView: View {
         .accessibilityLabel(vm.speechInput.isListening ? "Listening for your command" : "Voice mode active")
     }
 
+    @ViewBuilder
     private var voiceInputBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: vm.speechInput.isListening ? "waveform" : "mic")
-                .foregroundStyle(vm.speechInput.isListening ? .green : .secondary)
-                .accessibilityHidden(true)
-            if vm.speechInput.isListening {
-                Text(vm.speechInput.partialResult.isEmpty ? "Listening..." : vm.speechInput.partialResult)
-                    .font(.system(size: vm.fontSize, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            } else {
-                Text("Tap to speak")
-                    .font(.system(size: vm.fontSize, design: .monospaced))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
+        if vm.speechOutput.isSpeaking {
+            Button("Skip narration", systemImage: "forward.end.fill") { vm.skipNarration() }
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .accessibilityHint("Stops the speech and waits for your command.")
+        } else if vm.showConsole {
+            let listening = vm.speechInput.isListening
+            let text = vm.speechInput.partialResult
+            Label(listening ? (text.isEmpty ? "Listening" : text) : "Processing",
+                  systemImage: listening ? "waveform" : "mic")
+                .font(.headline)
+                .padding(.horizontal)
+                .frame(maxWidth: .infinity, minHeight: 48, alignment: .leading)
+                .background(platformSecondaryBackground)
+                .accessibilityLabel(listening ? "Listening for your command" : "Processing")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(platformSecondaryBackground)
-        .onTapGesture {
-            Task { await vm.listenForInput() }
-        }
-        .accessibilityLabel(vm.speechInput.isListening ? "Listening" : "Tap to speak a command")
-        .accessibilityAddTraits(.isButton)
     }
 
     private var charPrompt: some View {
-        Text("Press any key...")
-            .font(.system(size: vm.fontSize, design: .monospaced))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(platformSecondaryBackground)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onTapGesture {
-                vm.submitChar(32) // space
-            }
-            .accessibilityLabel("Press any key to continue")
-            .accessibilityAddTraits(.isButton)
+        HStack {
+            TextField("Key", text: $inputText)
+                .autocorrectionDisabled()
+                .onSubmit {
+                    if let key = VoiceCommand.key(inputText) { vm.submitChar(key) }
+                    inputText = ""
+                }
+                .accessibilityLabel("Key name or letter")
+            Button("Space") { vm.submitChar(32) }
+            Button("Return") { vm.submitChar(13) }
+        }
+        .buttonStyle(.bordered)
+        .padding()
     }
 
     // MARK: - Platform colors

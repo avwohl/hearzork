@@ -14,7 +14,7 @@ struct LibraryView: View {
     @State private var showProbe = false
     @State private var urlText = ""
     @State private var selectedGame: GameFile?
-    @State private var launchWithVoice = false
+    @State private var didLoad = false
     @State private var errorMessage: String?
     @State private var downloader = GameDownloader()
     @State private var selectedTab = 0
@@ -34,7 +34,7 @@ struct LibraryView: View {
                 #endif
 
                 // Voice listening indicator
-                if voice.voiceEnabled {
+                if voice.voiceEnabled || voice.speechInput.errorMessage != nil {
                     voiceStatusBar
                 }
             }
@@ -49,7 +49,7 @@ struct LibraryView: View {
             }
             .sheet(isPresented: $showURLInput) { urlInputSheet }
             .sheet(isPresented: $showAbout) { AboutView() }
-            .sheet(isPresented: $showProbe) { AECProbeView(voice: voice) }
+            .sheet(isPresented: $showProbe, onDismiss: resumeLibrary) { AECProbeView(voice: voice) }
             .alert("Error", isPresented: .init(
                 get: { (errorMessage ?? downloader.errorMessage) != nil },
                 set: { if !$0 { errorMessage = nil; downloader.errorMessage = nil } }
@@ -59,16 +59,21 @@ struct LibraryView: View {
                 Text(errorMessage ?? downloader.errorMessage ?? "")
             }
             #if os(iOS)
-            .fullScreenCover(item: $selectedGame) { game in
+            .fullScreenCover(item: $selectedGame, onDismiss: resumeLibrary) { game in
                 gameScreen(for: game)
             }
             #else
-            .sheet(item: $selectedGame) { game in
+            .sheet(item: $selectedGame, onDismiss: resumeLibrary) { game in
                 gameScreen(for: game)
                     .frame(minWidth: 600, minHeight: 400)
             }
             #endif
-            .task { await loadAll() }
+            .task {
+                guard !didLoad, ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+                didLoad = true
+                await loadAll()
+            }
+            .accessibilityAction(.magicTap) { voice.speechOutput.stop() }
             .onDisappear { voice.stopLibraryLoop() }
         }
     }
@@ -363,6 +368,7 @@ struct LibraryView: View {
                         showAbout = true
                     }
                     Button("Voice Diagnostics", systemImage: "waveform.badge.mic") {
+                        voice.stopLibraryLoop()
                         showProbe = true
                     }
                 } label: {
@@ -379,13 +385,16 @@ struct LibraryView: View {
     private func gameScreen(for game: GameFile) -> some View {
         GameScreen(game: game, voice: voice) {
             selectedGame = nil
-            launchWithVoice = false
-            // Restart voice listening in library if voice is still on
-            if voice.voiceEnabled {
-                configureVoiceLoop()
-                voice.startLibraryLoop()
-            }
         }
+    }
+
+    private func resumeLibrary() {
+        guard voice.voiceEnabled else {
+            voice.audio.shutdown()
+            return
+        }
+        configureVoiceLoop()
+        voice.startLibraryLoop()
     }
 
     // MARK: - Voice status bar
@@ -421,7 +430,8 @@ struct LibraryView: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial)
-        .accessibilityLabel(voice.isListening ? "Listening for voice command" : "Voice mode active")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(voice.speechInput.errorMessage ?? (voice.isListening ? "Listening for a command" : "Voice mode active"))
     }
 
     // MARK: - Voice navigation
@@ -465,22 +475,17 @@ struct LibraryView: View {
 
     private func loadAll() async {
         loadLocalGames()
-        let catalog = GameCatalog()
-        catalogGames = await catalog.fetch()
-        if catalogGames.isEmpty {
-            let localPath = Bundle.main.path(forResource: "games", ofType: "xml")
-                ?? "/Users/wohl/src/hearzork/games.xml"
-            if let data = try? Data(contentsOf: URL(fileURLWithPath: localPath)) {
-                catalogGames = catalog.parse(data: data)
-            }
+        if let url = Bundle.main.url(forResource: "games", withExtension: "xml"),
+           let data = try? Data(contentsOf: url) {
+            catalogGames = GameCatalog().parse(data: data)
         }
-        // Auto-start voice: request authorization and begin listening
-        if voice.voiceEnabled {
-            let ok = await voice.enableVoice()
-            if ok {
-                configureVoiceLoop()
-                voice.startLibraryLoop()
-            }
+        if voice.voiceEnabled, await voice.enableVoice(), selectedGame == nil, !showProbe {
+            resumeLibrary()
+        }
+        let remote = await GameCatalog().fetch()
+        if !remote.isEmpty {
+            catalogGames = remote
+            voice.libraryCatalogGames = remote
         }
     }
 
@@ -512,9 +517,10 @@ struct LibraryView: View {
 
         localGames = files.compactMap { url -> GameFile? in
             let ext = url.pathExtension.lowercased()
-            guard ext.hasPrefix("z") && ext.count <= 2 else { return nil }
+            guard (ext.hasPrefix("z") && ext.count <= 2) || ["zblorb", "zlb", "blorb"].contains(ext) else { return nil }
             return parseGameFile(url)
         }.sorted { $0.displayName < $1.displayName }
+        voice.libraryLocalGames = localGames
     }
 
     private func handleImport(_ result: Result<[URL], Error>) {
@@ -547,20 +553,17 @@ struct LibraryView: View {
 
     private func parseGameFile(_ url: URL) -> GameFile? {
         guard let data = try? Data(contentsOf: url),
-              data.count >= 64 else { return nil }
-        let version = Int(data[0x00])
-        guard (1...8).contains(version), version != 6 else { return nil }
-        let release = Int(data[0x02]) << 8 | Int(data[0x03])
-        let serial = String((0x12...0x17).map { Character(UnicodeScalar(data[$0])) })
+              let memory = try? Memory(storyData: data) else { return nil }
+        let header = Header(memory)
         let name = url.deletingPathExtension().lastPathComponent
             .replacingOccurrences(of: "_", with: " ")
             .replacingOccurrences(of: "-", with: " ")
         return GameFile(
             url: url,
             displayName: name.prefix(1).uppercased() + name.dropFirst(),
-            version: version,
-            release: release,
-            serial: serial
+            version: memory.version,
+            release: Int(header.releaseNumber),
+            serial: header.serialNumber
         )
     }
 
@@ -581,10 +584,17 @@ struct GameFile: Identifiable, Sendable {
 // MARK: - Game screen wrapper
 
 struct GameScreen: View {
-    @State private var vm = GameViewModel()
+    @State private var vm: GameViewModel
     let game: GameFile
     var voice: VoiceCoordinator
     let onDismiss: () -> Void
+
+    init(game: GameFile, voice: VoiceCoordinator, onDismiss: @escaping () -> Void) {
+        self.game = game
+        self.voice = voice
+        self.onDismiss = onDismiss
+        _vm = State(initialValue: GameViewModel(voice: voice))
+    }
 
     var body: some View {
         NavigationStack {
@@ -618,7 +628,7 @@ struct GameScreen: View {
 
                             Button {
                                 Task {
-                                    await vm.setVoiceMode(!vm.voiceMode, coordinator: voice)
+                                    await vm.setVoiceMode(!vm.voiceMode)
                                 }
                             } label: {
                                 Image(systemName: vm.voiceMode ? "mic.fill" : "mic.slash")
@@ -631,11 +641,17 @@ struct GameScreen: View {
                                 Divider()
                                 Toggle("Show Console", isOn: Binding(
                                     get: { vm.showConsole },
-                                    set: { vm.showConsole = $0 }
-                                ))
+                                    set: { visible in
+                                        vm.showConsole = visible
+                                        if !visible { vm.speechOutput.isEnabled = true }
+                                    }
+                                )).disabled(!vm.voiceMode)
                                 Toggle("Speech Output", isOn: Binding(
                                     get: { vm.speechOutput.isEnabled },
-                                    set: { vm.speechOutput.isEnabled = $0 }
+                                    set: { enabled in
+                                        vm.speechOutput.isEnabled = enabled
+                                        if !enabled { vm.showConsole = true }
+                                    }
                                 ))
                             } label: {
                                 Image(systemName: "gearshape")
@@ -646,16 +662,18 @@ struct GameScreen: View {
                 }
         }
         .task {
-            guard !vm.isRunning else { return }
+            guard vm.gameName.isEmpty else { return }
+            vm.onReturnToLibrary = onDismiss
+            if voice.voiceEnabled { await vm.setVoiceMode(true) }
+            guard !Task.isCancelled else { return }
             do {
                 try vm.loadGame(from: game.url)
-                if voice.voiceEnabled {
-                    await vm.setVoiceMode(true, coordinator: voice)
-                }
             } catch {
+                await voice.speak("Cannot open the game.")
                 onDismiss()
             }
         }
+        .onDisappear { vm.stopGame() }
     }
 
     @ViewBuilder

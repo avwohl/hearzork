@@ -35,7 +35,7 @@ struct AboutView: View {
                         Text("A voice-controlled Z-machine interpreter designed for visually impaired players.")
                             .font(.body)
                             .multilineTextAlignment(.center)
-                        Text("Play classic interactive fiction games like Zork entirely by voice. No touch or keyboard required.")
+                        Text("Wait for the tone before each command. Say voice help in a game for a list of controls.")
                             .font(.body)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -44,10 +44,10 @@ struct AboutView: View {
 
                     // Features
                     VStack(alignment: .leading, spacing: 12) {
-                        featureRow("mic.fill", "Full voice control with on-device speech recognition")
+                        featureRow("mic.fill", "On-device English speech recognition")
                         featureRow("speaker.wave.2.fill", "Text-to-speech reads game output aloud")
                         featureRow("textformat.size", "Adjustable large text console")
-                        featureRow("eye.slash", "Voice-only mode hides all visuals")
+                        featureRow("eye.slash", "Voice mode can hide the game text")
                         featureRow("cpu", "Z-machine versions 1-5, 7, 8")
                         featureRow("checkmark.seal", "Passes Czech compliance test suite")
                     }

@@ -65,7 +65,7 @@ final class Processor: @unchecked Sendable {
     }
 
     func run() async {
-        while running {
+        while running && !Task.isCancelled {
             let inst = instructionDecoder.decode(at: pc)
             pc = inst.address + inst.length
             await execute(inst)
@@ -445,10 +445,10 @@ final class Processor: @unchecked Sendable {
         case 0x0E: // insert_obj
             objectTable.insertObject(Int(a), into: Int(b))
         case 0x0F: // loadw
-            let addr = Int(a) + Int(signed(b)) * 2
+            let addr = Int(a &+ (b &* 2))
             store(inst, value: memory.readWord(addr))
         case 0x10: // loadb
-            let addr = Int(a) + Int(signed(b))
+            let addr = Int(a &+ b)
             store(inst, value: UInt16(memory.readByte(addr)))
         case 0x11: // get_prop
             store(inst, value: objectTable.getProperty(Int(a), Int(b)))
@@ -504,14 +504,14 @@ final class Processor: @unchecked Sendable {
             let array = resolveOperand(inst, 0)
             let index = resolveOperand(inst, 1)
             let value = resolveOperand(inst, 2)
-            let addr = Int(array) + Int(signed(index)) * 2
+            let addr = Int(array &+ (index &* 2))
             memory.writeWord(addr, value: value)
 
         case 0x02: // storeb
             let array = resolveOperand(inst, 0)
             let index = resolveOperand(inst, 1)
             let value = resolveOperand(inst, 2)
-            let addr = Int(array) + Int(signed(index))
+            let addr = Int(array &+ index)
             memory.writeByte(addr, value: UInt8(value & 0xFF))
 
         case 0x03: // put_prop
@@ -529,10 +529,10 @@ final class Processor: @unchecked Sendable {
                 showStatusBar()
             }
 
-            let input = await io.readLine(maxChars: Int(memory.readByte(Int(textBuf))))
-
-            // Write input to text buffer
-            let inputBytes = Array(input.lowercased().utf8)
+            let limit = Int(memory.readByte(Int(textBuf)))
+            let input = await io.readLine(maxChars: limit)
+            // A long transcript must fit the story buffer and the one-byte count.
+            let inputBytes = input.lowercased().unicodeScalars.prefix(limit).map(textDecoder.zsciiCode)
             if version <= 4 {
                 // V1-4: characters stored from byte 1 onward, terminated by a zero byte.
                 // There is NO length byte in this layout (Z-Machine Standard §15).

@@ -13,9 +13,8 @@ targets:
     platform: iOS
     sources:
       - HearZork
-    resources:
-      - path: HearZork/Resources
-        optional: true
+      - path: games.xml
+        buildPhase: resources
     configFiles:
       Debug: Config.xcconfig
       Release: Config.xcconfig
@@ -36,11 +35,17 @@ targets:
         DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER: NO
     entitlements:
       path: HearZork/HearZork.entitlements
+      properties:
+        com.apple.security.device.audio-input: true
   HearZorkTests:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - Tests
+      - path: Tests
+        excludes: ["Fixtures"]
+      - path: Tests/Fixtures
+        type: folder
+        buildPhase: resources
     dependencies:
       - target: HearZork_iOS
     settings:

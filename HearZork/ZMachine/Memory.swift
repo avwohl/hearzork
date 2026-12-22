@@ -9,17 +9,43 @@ final class Memory {
     let highBase: Int
     let version: Int
 
+    /// Read the ZCOD chunk of a Blorb archive, regardless of the file extension.
+    private static func storyBytes(_ data: Data) throws -> [UInt8] {
+        let bytes = [UInt8](data)
+        guard bytes.starts(with: "FORM".utf8) else { return bytes }
+        func length(at offset: Int) -> Int {
+            bytes[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+        }
+        guard bytes.count >= 12, bytes[8..<12].elementsEqual("IFRS".utf8) else {
+            throw ZError.invalidArchive
+        }
+        let end = 8 + length(at: 4)
+        guard end <= bytes.count else { throw ZError.invalidArchive }
+        var offset = 12
+        while offset + 8 <= end {
+            let size = length(at: offset + 4)
+            let next = offset + 8 + size
+            guard next <= end else { throw ZError.invalidArchive }
+            if bytes[offset..<(offset + 4)].elementsEqual("ZCOD".utf8) {
+                return Array(bytes[(offset + 8)..<next])
+            }
+            offset = next + size % 2
+        }
+        throw ZError.invalidArchive
+    }
+
     init(storyData: Data) throws {
-        guard storyData.count >= 64 else {
+        let raw = try Self.storyBytes(storyData)
+        guard raw.count >= 64 else {
             throw ZError.storyTooSmall
         }
-        let raw = [UInt8](storyData)
         self.version = Int(raw[0x00])
         guard (1...8).contains(version), version != 6 else {
             throw ZError.unsupportedVersion(version)
         }
         self.staticBase = Int(raw[0x0E]) << 8 | Int(raw[0x0F])
         self.highBase = Int(raw[0x04]) << 8 | Int(raw[0x05])
+        guard staticBase <= raw.count else { throw ZError.invalidAddress(staticBase) }
         self.bytes = raw
         self.originalBytes = raw
     }
@@ -95,6 +121,7 @@ final class Memory {
 }
 
 enum ZError: Error, CustomStringConvertible {
+    case invalidArchive
     case storyTooSmall
     case unsupportedVersion(Int)
     case invalidAddress(Int)
@@ -109,6 +136,7 @@ enum ZError: Error, CustomStringConvertible {
 
     var description: String {
         switch self {
+        case .invalidArchive: return "No valid Z-machine story in the archive"
         case .storyTooSmall: return "Story file is too small (minimum 64 bytes)"
         case .unsupportedVersion(let v): return "Unsupported Z-machine version: \(v)"
         case .invalidAddress(let a): return "Invalid memory address: \(a)"

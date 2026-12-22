@@ -55,7 +55,7 @@ final class TextDecoder {
         var zchars: [UInt8] = []
         var addr = address
         var done = false
-        while !done {
+        while !done && addr >= 0 && addr < memory.size - 1 {
             let word = memory.readWord(addr)
             done = (word & 0x8000) != 0
             zchars.append(UInt8((word >> 10) & 0x1F))
@@ -194,7 +194,7 @@ final class TextDecoder {
         var zchars: [UInt8] = []
         var addr = wordAddr
         var done = false
-        while !done {
+        while !done && addr >= 0 && addr < memory.size - 1 {
             let word = memory.readWord(addr)
             done = (word & 0x8000) != 0
             zchars.append(UInt8((word >> 10) & 0x1F))

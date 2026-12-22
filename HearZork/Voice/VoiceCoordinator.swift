@@ -1,22 +1,36 @@
 import SwiftUI
 
-/// App-level voice coordinator shared between the library and game screens.
-///
-/// Owns the single shared AudioGraph (echo-cancelled engine) and wires it into
-/// both the recogniser and the TTS player. The library command loop is a plain
-/// async `Task` on the main actor — no background GCD queue, no
-/// `DispatchQueue.main.sync`, no semaphores, no wall-clock sleeps. The old
-/// design needed all of that to work around the missing echo cancellation; with
-/// AEC the loop is just speak → listen → handle.
+@MainActor
+protocol VoiceChannel: AnyObject {
+    func speak(_ text: String) async
+    func listen() async -> String?
+    func cancelTurn()
+}
+
+extension VoiceChannel {
+    /// Keep the prompt open through silence. Never forward a canceled result.
+    func nextCommand(after prompt: String) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        if !prompt.isEmpty { await speak(prompt) }
+        while !Task.isCancelled {
+            guard let result = await listen(), !Task.isCancelled else { return nil }
+            let command = VoiceCommand.normalize(result)
+            if !command.isEmpty { return command }
+            await speak("No command. Speak after the tone.")
+        }
+        return nil
+    }
+}
+
+/// Share one audio session between the library, the game and the diagnostic.
 @MainActor
 @Observable
-final class VoiceCoordinator {
+final class VoiceCoordinator: VoiceChannel {
     let audio = AudioGraph()
     let speechInput = SpeechInput()
     let speechOutput = SpeechOutput()
 
-    var isAuthorized = false
-    var isListening = false
+    var isListening: Bool { speechInput.isListening }
 
     private var _voiceEnabled = true
     var voiceEnabled: Bool {
@@ -43,9 +57,16 @@ final class VoiceCoordinator {
     }
 
     func enableVoice() async -> Bool {
-        if !isAuthorized {
-            guard await speechInput.requestAuthorization() else { return false }
-            isAuthorized = true
+        if !speechInput.isAuthorized {
+            guard await speechInput.requestAuthorization() else {
+                await reportFailure()
+                return false
+            }
+        }
+        guard !Task.isCancelled else { return false }
+        guard speechInput.prepare() else {
+            await reportFailure()
+            return false
         }
         voiceEnabled = true
         return true
@@ -54,132 +75,169 @@ final class VoiceCoordinator {
     func disableVoice() {
         voiceEnabled = false
         stopLibraryLoop()
+        cancelTurn()
+        audio.shutdown()
+    }
+
+    private func reportFailure() async {
+        guard !Task.isCancelled else { return }
+        _voiceEnabled = false
+        audio.shutdown()
+        await speak(speechInput.errorMessage ?? "Voice mode is unavailable.")
+    }
+
+    func speak(_ text: String) async {
+        await speechOutput.speakAndWait(text)
+    }
+
+    func listen() async -> String? {
+        if let result = await speechInput.listen() { return result }
+        guard !Task.isCancelled, speechInput.errorMessage != nil else { return nil }
+        // Retry once without the custom model if the recognition service fails.
+        speechInput.setVocabulary([])
+        await speak("Speech recognition stopped. Try again after the tone.")
+        guard !Task.isCancelled else { return nil }
+        if let result = await speechInput.listen() { return result }
+        await reportFailure()
+        return nil
+    }
+
+    func cancelTurn() {
         speechInput.stopListening()
         speechOutput.stop()
     }
 
-    func stopSpeaking() { speechOutput.stop() }
-
-    // MARK: - Library voice loop
-
     func startLibraryLoop() {
         stopLibraryLoop()
-        let localGames = libraryLocalGames
-        let catalogCount = libraryCatalogGames.count
+        guard voiceEnabled, speechInput.isAuthorized else { return }
+        speechOutput.isEnabled = true
+        choices = libraryLocalGames.map(Choice.local)
+        page = 0
+        speechInput.setVocabulary([])
+        speechInput.hints = libraryLocalGames.map(\.displayName) + libraryCatalogGames.map(\.title)
         loopTask = Task { [weak self] in
             guard let self else { return }
-            await self.speechOutput.speakAndWait(self.buildAnnouncement(localGames: localGames, catalogCount: catalogCount))
-            while !Task.isCancelled && self.voiceEnabled {
-                self.isListening = true
-                let command = await self.speechInput.listen()
-                self.isListening = false
-                if Task.isCancelled { break }
-                let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty else { continue }
-                await self.handleLibraryCommand(trimmed)
+            var prompt = buildAnnouncement()
+            while !Task.isCancelled && voiceEnabled {
+                guard let command = await nextCommand(after: prompt) else { break }
+                prompt = ""
+                await handleLibraryCommand(command)
             }
         }
     }
 
     func stopLibraryLoop() {
-        loopTask?.cancel()
-        loopTask = nil
-        speechInput.stopListeningCore()
-        speechOutput.stop()
+        guard let loopTask else { return }
+        loopTask.cancel()
+        self.loopTask = nil
+        cancelTurn()
     }
 
     // MARK: - Library command handling
 
+    private enum Choice {
+        case local(GameFile)
+        case catalog(CatalogGame)
+
+        var title: String {
+            switch self {
+            case .local(let game): return game.displayName
+            case .catalog(let game): return game.title
+            }
+        }
+    }
+
+    private var choices: [Choice] = []
+    private var page = 0
+    private let pageSize = 5
+
     private func handleLibraryCommand(_ command: String) async {
-        let lower = command.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if lower == "help" || lower == "commands" {
-            var help = ""
-            if !libraryLocalGames.isEmpty {
-                help += "Your games: \(libraryLocalGames.map(\.displayName).joined(separator: ", ")). Say a game name to play it. "
-            } else {
-                help += "Say the name of a game to play it. "
-            }
-            help += "Say download and a game name to download it. Say browse to hear the catalog. Say voice off to disable voice mode."
-            await speechOutput.speakAndWait(help)
-            return
-        }
-
-        if lower == "voice off" || lower == "stop voice" || lower == "disable voice" {
+        switch command {
+        case "help", "commands":
+            await speak("Say my games or browse. Say a game name or game and a number. Say next or previous for another page. Say voice off for touch controls.")
+        case "voice off", "stop voice", "disable voice":
             disableVoice()
-            return
-        }
-
-        if lower == "list games" || lower == "my games" || lower == "list" {
+        case "list games", "my games", "list":
             onSelectTab?(1)
-            if libraryLocalGames.isEmpty {
-                await speechOutput.speakAndWait("You don't have any downloaded games yet. Say browse to hear available games.")
-            } else {
-                await speechOutput.speakAndWait("Your games: \(libraryLocalGames.map(\.displayName).joined(separator: ". ")). Say a game name to play it.")
-            }
-            return
-        }
-
-        if lower == "browse" || lower == "browse games" || lower == "catalog" || lower == "browse catalog" {
+            choices = libraryLocalGames.map(Choice.local)
+            page = 0
+            await readPage()
+        case "browse", "browse games", "catalog", "browse catalog":
             onSelectTab?(0)
-            if libraryCatalogGames.isEmpty {
-                await speechOutput.speakAndWait("The catalog is still loading. Please try again in a moment.")
+            choices = libraryCatalogGames.map(Choice.catalog)
+            page = 0
+            await readPage()
+        case "repeat", "next", "next page", "previous", "previous page":
+            if command.hasPrefix("next"), page + pageSize < choices.count { page += pageSize }
+            if command.hasPrefix("previous") { page = max(0, page - pageSize) }
+            await readPage()
+        default:
+            let name = command.hasPrefix("play ") ? String(command.dropFirst(5)) : command
+            if name.hasPrefix("game "), let index = Self.gameIndex(String(name.dropFirst(5))),
+               choices.indices.contains(index) {
+                await select(choices[index])
+            } else if name.hasPrefix("download ") {
+                let title = String(name.dropFirst("download ".count))
+                guard let game = findCatalogGame(title, in: libraryCatalogGames) else {
+                    await speak("No unique match. Say browse to hear game numbers.")
+                    return
+                }
+                await handleDownload(game)
+            } else if let game = findLocalGame(name, in: libraryLocalGames) {
+                await select(.local(game))
+            } else if let game = findCatalogGame(name, in: libraryCatalogGames) {
+                await select(.catalog(game))
             } else {
-                await readCatalog(libraryCatalogGames)
+                await speak("No unique match. Say my games or browse to hear game numbers.")
             }
+        }
+    }
+
+    static func gameIndex(_ spoken: String) -> Int? {
+        let numbers = NumberFormatter()
+        numbers.locale = Locale(identifier: "en_US")
+        numbers.numberStyle = .spellOut
+        guard let number = Int(spoken) ?? numbers.number(from: spoken)?.intValue, number > 0 else { return nil }
+        return number - 1
+    }
+
+    private func readPage() async {
+        guard !choices.isEmpty else {
+            await speak("No games in the list. Say browse for the catalog.")
             return
         }
+        let end = min(page + pageSize, choices.count)
+        var prompt = (page..<end).map { "Game \($0 + 1). \(choices[$0].title)." }.joined(separator: " ")
+        if end < choices.count { prompt += " Say next for more games." }
+        if page > 0 { prompt += " Say previous to go back." }
+        prompt += " Say game and a number to download or play."
+        await speak(prompt)
+    }
 
-        if lower.hasPrefix("download ") {
-            await handleDownload(String(lower.dropFirst("download ".count)))
-            return
-        }
-
-        if let game = findLocalGame(lower, in: libraryLocalGames) {
-            await speechOutput.speakAndWait("Playing \(game.displayName).")
+    private func select(_ choice: Choice) async {
+        switch choice {
+        case .catalog(let game):
+            if !game.isDownloaded {
+                await handleDownload(game)
+            } else if let local = libraryLocalGames.first(where: { $0.url.lastPathComponent == game.filename }) {
+                await select(.local(local))
+            } else {
+                await speak("Cannot open the game file.")
+            }
+        case .local(let game):
+            await speak("Start \(game.displayName). Say voice help after the tone for voice commands.")
+            guard !Task.isCancelled else { return }
             onPlayGame?(game)
-            return
         }
-
-        let catalog = libraryCatalogGames
-        if let catGame = findCatalogGame(lower, in: catalog), catGame.isDownloaded,
-           let local = libraryLocalGames.first(where: { $0.url.lastPathComponent == catGame.filename }) {
-            await speechOutput.speakAndWait("Playing \(catGame.title).")
-            onPlayGame?(local)
-            return
-        }
-
-        if let catGame = findCatalogGame(lower, in: catalog), !catGame.isDownloaded {
-            await speechOutput.speakAndWait("\(catGame.title) is not downloaded yet. Downloading now.")
-            await handleDownload(lower)
-            return
-        }
-
-        await speechOutput.speakAndWait("I didn't understand \(command). Say help for available commands.")
     }
 
-    private func readCatalog(_ catalog: [CatalogGame]) async {
-        let classics = catalog.filter { $0.category == "classic" }
-        let community = catalog.filter { $0.category == "community" }
-        if !classics.isEmpty {
-            await speechOutput.speakAndWait("Classics: \(classics.map { "\($0.title) by \($0.author)" }.joined(separator: ". ")).")
-        }
-        if !community.isEmpty {
-            await speechOutput.speakAndWait("Community favorites: \(community.map { "\($0.title) by \($0.author)" }.joined(separator: ". ")).")
-        }
-        await speechOutput.speakAndWait("Say download and a game name to download, or say a game name to play.")
-    }
-
-    private func handleDownload(_ gameName: String) async {
-        guard let catGame = findCatalogGame(gameName, in: libraryCatalogGames) else {
-            await speechOutput.speakAndWait("I couldn't find a game matching \(gameName). Say browse to hear available games.")
-            return
-        }
+    private func handleDownload(_ catGame: CatalogGame) async {
         if catGame.isDownloaded {
-            await speechOutput.speakAndWait("\(catGame.title) is already downloaded. Say \(catGame.title) to play it.")
+            await speechOutput.speakAndWait("\(catGame.title) is already downloaded. Say \(catGame.title) to play.")
             return
         }
         await speechOutput.speakAndWait("Downloading \(catGame.title).")
+        guard !Task.isCancelled else { return }
         let success = await withCheckedContinuation { (cont: CheckedContinuation<Bool, Never>) in
             if let onDownloadGame {
                 onDownloadGame(catGame) { cont.resume(returning: $0) }
@@ -187,63 +245,51 @@ final class VoiceCoordinator {
                 cont.resume(returning: false)
             }
         }
+        guard !Task.isCancelled else { return }
         if success {
             onRefreshLocalGames?()
-            await speechOutput.speakAndWait("\(catGame.title) downloaded. Say \(catGame.title) to play it.")
+            await speak("Download complete. Say the same game name or number to play.")
         } else {
-            await speechOutput.speakAndWait("Download failed. Please try again.")
+            await speak("Download failed. Try again.")
         }
     }
 
-    // MARK: - Announcement + fuzzy matching
+    // MARK: - Announcement and title lookup
 
-    private func buildAnnouncement(localGames: [GameFile], catalogCount: Int) -> String {
-        var greeting = "Welcome to HearZork."
-        if !localGames.isEmpty {
-            greeting += " You have \(localGames.count) game\(localGames.count == 1 ? "" : "s") ready to play: \(localGames.map(\.displayName).joined(separator: ", "))."
-            greeting += " Say the name of a game to play it."
-        }
-        if catalogCount > 0 { greeting += " \(catalogCount) games available to browse." }
+    private func buildAnnouncement() -> String {
+        var greeting = "Welcome to HearZork. Speak after the tone."
+        if !libraryLocalGames.isEmpty { greeting += " Say my games for your list." }
+        if !libraryCatalogGames.isEmpty { greeting += " Say browse for the catalog." }
         greeting += " Say help for commands."
         return greeting
     }
 
     private func findLocalGame(_ name: String, in games: [GameFile]) -> GameFile? {
-        let lower = name.lowercased()
-        if let g = games.first(where: { $0.displayName.lowercased() == lower }) { return g }
-        if let g = games.first(where: { $0.displayName.lowercased().contains(lower) }) { return g }
-        if let g = games.first(where: { lower.contains($0.displayName.lowercased()) }) { return g }
-        let stripped = lower.filter { $0.isLetter || $0.isNumber }
-        for g in games {
-            let gs = g.displayName.lowercased().filter { $0.isLetter || $0.isNumber }
-            if stripped == gs || stripped.contains(gs) || gs.contains(stripped) { return g }
-        }
-        let romanized = Self.romanizeNumbers(lower)
-        if romanized != lower {
-            if let g = games.first(where: { $0.displayName.lowercased().contains(romanized) }) { return g }
-            if let g = games.first(where: { romanized.contains($0.displayName.lowercased()) }) { return g }
-        }
-        return nil
+        Self.match(name, in: games, title: \.displayName)
     }
 
     private func findCatalogGame(_ name: String, in games: [CatalogGame]) -> CatalogGame? {
-        let lower = name.lowercased()
-        if let g = games.first(where: { $0.title.lowercased() == lower }) { return g }
-        if let g = games.first(where: { lower.contains($0.title.lowercased()) }) { return g }
-        if let g = games.first(where: { $0.title.lowercased().contains(lower) }) { return g }
-        let stripped = lower.filter { $0.isLetter || $0.isNumber }
-        for g in games {
-            let gs = g.title.lowercased().filter { $0.isLetter || $0.isNumber }
-            if stripped == gs || gs.contains(stripped) { return g }
-        }
-        let romanized = Self.romanizeNumbers(lower)
-        if romanized != lower, let g = games.first(where: { $0.title.lowercased().contains(romanized) }) { return g }
-        return nil
+        Self.match(name, in: games, title: \.title)
     }
 
-    private static func romanizeNumbers(_ text: String) -> String {
-        let map = ["10": "x", "9": "ix", "8": "viii", "7": "vii", "6": "vi",
-                   "5": "v", "4": "iv", "3": "iii", "2": "ii", "1": "i"]
-        return text.split(separator: " ").map { map[String($0)] ?? String($0) }.joined(separator: " ")
+    /// Avoid a download or launch if a partial name matches several games.
+    static func match<Game>(_ name: String, in games: [Game], title: KeyPath<Game, String>) -> Game? {
+        func words(_ value: String) -> String {
+            let numbers = ["one": "1", "two": "2", "three": "3", "i": "1", "ii": "2", "iii": "3"]
+            return value.lowercased().split { !$0.isLetter && !$0.isNumber }
+                .map { numbers[String($0)] ?? String($0) }.joined()
+        }
+        let key = words(name)
+        guard !key.isEmpty else { return nil }
+        let exact = games.filter { words($0[keyPath: title]) == key }
+        if exact.count == 1 { return exact.first }
+        let short = games.filter {
+            let title = $0[keyPath: title]
+            return words(String(title.prefix { $0 != "(" && $0 != ":" })) == key
+        }
+        if short.count == 1 { return short.first }
+        guard key.count > 2 else { return nil }
+        let matches = games.filter { words($0[keyPath: title]).hasPrefix(key) }
+        return matches.count == 1 ? matches.first : nil
     }
 }

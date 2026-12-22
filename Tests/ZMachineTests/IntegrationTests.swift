@@ -64,28 +64,16 @@ final class IntegrationTests: XCTestCase {
     }
 
     func testZork1InitialOutput() async throws {
-        let data = try loadStory("zork1.z3")
-        let memory = try Memory(storyData: data)
-        let testIO = TestIO()
-        testIO.inputLines = ["quit", "y"]
-        let processor = Processor(memory: memory, io: testIO)
+        let output = try await TestFixtures.run("zork1.z3", inputs: ["open mailbox", "read leaflet"])
+        XCTAssertTrue(output.lowercased().contains("white house"))
+        XCTAssertTrue(output.lowercased().contains("leaflet"))
+    }
 
-        // Run with a timeout to avoid hanging
-        let task = Task { @Sendable in
-            await processor.start()
+    func testLargeInformStoriesReachInput() async throws {
+        for file in ["dreamhold.z8", "anchor.z8", "lostpig.z8", "dangerous_curves.z8"] {
+            let output = try await TestFixtures.run(file, inputs: ["space", "look", "inventory"])
+            XCTAssertFalse(output.isEmpty, file)
         }
-
-        // Give it 5 seconds
-        try await Task.sleep(nanoseconds: 5_000_000_000)
-        processor.running = false
-        task.cancel()
-
-        // Zork I should print something about a "white house"
-        let output = testIO.outputBuffer.lowercased()
-        XCTAssertTrue(
-            output.contains("white house") || output.contains("zork"),
-            "Zork I initial output should mention 'white house' or 'zork'. Got: \(String(output.prefix(500)))"
-        )
     }
 
     func testCursesV5Loads() throws {

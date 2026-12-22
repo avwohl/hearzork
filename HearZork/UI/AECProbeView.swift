@@ -1,8 +1,6 @@
 import SwiftUI
 
-/// One-tap on-device test for acoustic echo cancellation: speaks a known phrase
-/// through the engine with the mic open and reports whether the recognizer
-/// hears the app's own speech. See AECProbe.
+/// Check echo and the first words after the tone.
 struct AECProbeView: View {
     var voice: VoiceCoordinator
     @Environment(\.dismiss) private var dismiss
@@ -12,12 +10,12 @@ struct AECProbeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
-                    Text("Plays a fixed phrase through the speaker with the mic open, then checks whether speech recognition picked up the app's own voice. Run it on a real device — echo cancellation does not work in the Simulator.")
+                    Text("The normal test checks for echo and lost words. The open microphone test checks for echo during speech.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
 
                     GroupBox("Phrase") {
-                        Text(probe?.phrase ?? "")
+                        Text(AECProbe.phrase)
                             .font(.body)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -36,27 +34,27 @@ struct AECProbeView: View {
                             .font(.callout)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Toggle("Mute mic during speech (half-duplex fallback)", isOn: Binding(
-                            get: { probe.muteDuringSpeech },
-                            set: { probe.muteDuringSpeech = $0 }
+                        Toggle("Test with the microphone open during speech", isOn: Binding(
+                            get: { probe.testOpenMic },
+                            set: { probe.testOpenMic = $0 }
                         ))
                         .disabled(probe.isRunning)
 
                         Button {
-                            Task { await probe.run() }
+                            probe.run()
                         } label: {
-                            Label(probe.isRunning ? "Running…" : "Run probe", systemImage: "waveform.badge.mic")
+                            Label(probe.isRunning ? "Running…" : "Run test", systemImage: "waveform.badge.mic")
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(probe.isRunning)
-                        .accessibilityHint("Speaks a phrase and reports whether the microphone hears it")
+                        .accessibilityHint("Follow the spoken instructions.")
                     }
                 }
                 .padding()
             }
-            .navigationTitle("AEC Probe")
+            .navigationTitle("Voice Diagnostics")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -66,6 +64,7 @@ struct AECProbeView: View {
                 }
             }
             .onAppear { if probe == nil { probe = AECProbe(voice: voice) } }
+            .onDisappear { probe?.stop() }
         }
     }
 
@@ -75,9 +74,9 @@ struct AECProbeView: View {
             switch verdict {
             case .idle:          return ("Not run yet", .secondary, "circle")
             case .running:       return ("Running…", .blue, "waveform")
-            case .clear:         return ("AEC working — no echo heard", .green, "checkmark.circle.fill")
-            case .leaked:        return ("Echo leaked — AEC not cancelling TTS", .red, "exclamationmark.triangle.fill")
-            case .inconclusive:  return ("Inconclusive — rerun in a quiet room", .orange, "questionmark.circle.fill")
+            case .clear:         return ("Command recognized", .green, "checkmark.circle.fill")
+            case .leaked:        return ("Possible echo", .red, "exclamationmark.triangle.fill")
+            case .inconclusive:  return ("Inconclusive", .orange, "questionmark.circle.fill")
             case .failed(let m): return ("Failed: \(m)", .red, "xmark.octagon.fill")
             }
         }()

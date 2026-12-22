@@ -64,14 +64,8 @@ final class GameDownloader {
 
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
-            guard data.count >= 64 else {
-                errorMessage = "File too small to be a Z-machine story"
-                return nil
-            }
-            // Basic Z-machine header check
-            let version = Int(data[0])
-            guard (1...8).contains(version), version != 6 else {
-                errorMessage = "Not a supported Z-machine file (version \(Int(data[0])))"
+            guard (try? Memory(storyData: data)) != nil else {
+                errorMessage = "Select a supported Z-machine story or Blorb file."
                 return nil
             }
 

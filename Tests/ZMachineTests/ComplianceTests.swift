@@ -11,29 +11,10 @@ final class ComplianceTests: XCTestCase {
         try TestFixtures.load(name)
     }
 
-    /// Run a story file to completion or timeout, returning captured output.
-    func runStory(_ name: String, inputs: [String] = [], timeout: UInt64 = 10_000_000_000) async throws -> String {
-        let data = try loadStory(name)
-        let memory = try Memory(storyData: data)
-        let testIO = TestIO()
-        testIO.inputLines = inputs
-        let processor = Processor(memory: memory, io: testIO)
-
-        let task = Task { @Sendable in
-            await processor.start()
-        }
-
-        try await Task.sleep(nanoseconds: timeout)
-        processor.running = false
-        task.cancel()
-
-        return testIO.outputBuffer
-    }
-
     // MARK: - Czech V5
 
     func testCzechV5Passes() async throws {
-        let output = try await runStory("czech.z5")
+        let output = try await TestFixtures.run("czech.z5")
 
         // Czech self-reports its results
         XCTAssertTrue(
@@ -53,7 +34,7 @@ final class ComplianceTests: XCTestCase {
     // MARK: - Czech V3
 
     func testCzechV3Passes() async throws {
-        let output = try await runStory("czech.z3")
+        let output = try await TestFixtures.run("czech.z3")
 
         XCTAssertTrue(
             output.contains("Failed: 0"),
@@ -68,7 +49,7 @@ final class ComplianceTests: XCTestCase {
     // MARK: - Czech V8
 
     func testCzechV8Passes() async throws {
-        let output = try await runStory("czech.z8")
+        let output = try await TestFixtures.run("czech.z8")
 
         XCTAssertTrue(
             output.contains("Failed: 0"),
@@ -83,7 +64,7 @@ final class ComplianceTests: XCTestCase {
     // MARK: - Czech V4
 
     func testCzechV4Passes() async throws {
-        let output = try await runStory("czech.z4")
+        let output = try await TestFixtures.run("czech.z4")
 
         XCTAssertTrue(
             output.contains("Failed: 0"),
@@ -98,12 +79,11 @@ final class ComplianceTests: XCTestCase {
     // MARK: - Czech output comparison
 
     func testCzechV5OutputMatchesExpected() async throws {
-        let output = try await runStory("czech.z5")
+        let output = try await TestFixtures.run("czech.z5")
         let expected = try String(contentsOf: TestFixtures.url("czech.out5"), encoding: .utf8)
 
-        // Compare line by line, skipping header info that varies per interpreter
-        let outputLines = output.components(separatedBy: "\n")
-        let expectedLines = expected.components(separatedBy: "\n")
+        let totals = try XCTUnwrap(expected.split(whereSeparator: \.isNewline).first { $0.hasPrefix("Passed:") })
+        XCTAssertTrue(output.contains(totals))
 
         // Check key test sections exist
         let sections = ["Jumps", "Variables", "Arithmetic ops", "Logical ops",
@@ -146,28 +126,14 @@ final class ComplianceTests: XCTestCase {
         let memory = try Memory(storyData: data)
         XCTAssertEqual(memory.version, 5)
 
-        let testIO = TestIO()
-        let processor = Processor(memory: memory, io: testIO)
-
-        let task = Task { @Sendable in
-            await processor.start()
-        }
-
-        try await Task.sleep(nanoseconds: 5_000_000_000)
-        processor.running = false
-        task.cancel()
-
-        // TerpEtude should produce some output
-        XCTAssertFalse(
-            testIO.outputBuffer.isEmpty,
-            "TerpEtude should produce output"
-        )
+        let output = try await TestFixtures.run("etude.z5")
+        XCTAssertFalse(output.isEmpty)
     }
 
     // MARK: - Multiple game smoke tests
 
     func testAdventV3Starts() async throws {
-        let output = try await runStory("advent.z3", inputs: ["quit", "y"], timeout: 5_000_000_000)
+        let output = try await TestFixtures.run("advent.z3", inputs: ["quit", "y"])
         XCTAssertFalse(output.isEmpty, "Advent should produce output")
     }
 
@@ -178,7 +144,7 @@ final class ComplianceTests: XCTestCase {
     }
 
     func test905V5Starts() async throws {
-        let output = try await runStory("905.z5", inputs: ["quit", "y"], timeout: 5_000_000_000)
+        let output = try await TestFixtures.run("905.z5", inputs: ["quit", "y"])
         XCTAssertFalse(output.isEmpty, "905 should produce output")
     }
 

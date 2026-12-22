@@ -1,35 +1,41 @@
-import AVFoundation
+@preconcurrency import AVFoundation
 
-/// Text-to-speech. Renders speech **through the shared AudioGraph** (via
-/// `AVSpeechSynthesizer.write` → `AVAudioConverter` → the engine's player node)
-/// so the voice-processing echo canceller has a reference signal and the
-/// recogniser does not hear the app's own speech. When no shared engine is
-/// attached it falls back to plain `AVSpeechSynthesizer.speak`.
-///
-/// The public surface (isSpeaking / isEnabled / volume / rate / speak /
-/// speakAndWait / stop / increaseRate / decreaseRate) is unchanged so the UI
-/// keeps binding to it.
+@MainActor
+protocol SpeechPlayer: AnyObject {
+    var isConfigured: Bool { get }
+    var playerFormat: AVAudioFormat { get }
+    func play(_ buffer: AVAudioPCMBuffer, onPlayback: @escaping @Sendable () -> Void)
+    func stopPlayback()
+}
+
+/// Synthesis and playback can finish in either order.
+struct PlaybackProgress {
+    private var pending = 0
+    private var synthesisEnded = false
+    var complete: Bool { synthesisEnded && pending == 0 }
+
+    mutating func scheduled() { pending += 1 }
+    mutating func played() { pending -= 1 }
+    mutating func endSynthesis() { synthesisEnded = true }
+}
+
 @MainActor
 @Observable
-final class SpeechOutput: NSObject, @unchecked Sendable {
-    @ObservationIgnored nonisolated(unsafe) let synthesizer = AVSpeechSynthesizer()
-
-    /// Shared engine for AEC-referenced playback. Set by VoiceCoordinator.
-    @ObservationIgnored weak var audio: AudioGraph?
-
-    private let continuationLock = NSLock()
-    @ObservationIgnored nonisolated(unsafe) private var _speakContinuation: CheckedContinuation<Void, Never>?
-    @ObservationIgnored nonisolated(unsafe) private var _engineSpeaking = false
-
+final class SpeechOutput: NSObject {
+    @ObservationIgnored private let synthesizer = AVSpeechSynthesizer()
+    @ObservationIgnored weak var audio: (any SpeechPlayer)?
+    @ObservationIgnored private var continuation: CheckedContinuation<Void, Never>?
+    @ObservationIgnored private var fallback: AVSpeechUtterance?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var progress = PlaybackProgress()
+    @ObservationIgnored private var watchdog: Task<Void, Never>?
+    private(set) var isSpeaking = false
     var rate: Float = AVSpeechUtteranceDefaultSpeechRate
     var pitch: Float = 1.0
     var volume: Float = 1.0
     var voiceIdentifier: String?
-    var isEnabled = true
-
-    /// True while speaking (engine path or synth path).
-    var isSpeaking: Bool {
-        _engineSpeaking || synthesizer.isSpeaking
+    var isEnabled = true {
+        didSet { if !isEnabled { stop() } }
     }
 
     override init() {
@@ -37,140 +43,121 @@ final class SpeechOutput: NSObject, @unchecked Sendable {
         synthesizer.delegate = self
     }
 
-    private func makeUtterance(_ text: String) -> AVSpeechUtterance {
-        let u = AVSpeechUtterance(string: text)
-        u.rate = rate
-        u.pitchMultiplier = pitch
-        u.volume = volume
-        if let id = voiceIdentifier, let v = AVSpeechSynthesisVoice(identifier: id) {
-            u.voice = v
-        } else {
-            u.voice = AVSpeechSynthesisVoice(language: "en-US")
-        }
-        return u
-    }
-
-    /// Speak text (fire and forget).
-    func speak(_ text: String) {
-        guard isEnabled else { return }
-        let cleaned = cleanForSpeech(text)
-        guard !cleaned.isEmpty else { return }
-        let utterance = makeUtterance(cleaned)
-        if let audio, audio.isConfigured {
-            renderThroughEngine(utterance, audio: audio, onDone: nil)
-        } else {
-            synthesizer.speak(utterance)
-        }
-    }
-
-    /// Speak text and suspend until synthesis completes.
+    /// Wait for the speaker to finish the last buffer before the next turn.
     func speakAndWait(_ text: String) async {
-        guard isEnabled else { return }
-        let cleaned = cleanForSpeech(text)
-        guard !cleaned.isEmpty else { return }
-        let utterance = makeUtterance(cleaned)
-        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            continuationLock.lock()
-            _speakContinuation = cont
-            continuationLock.unlock()
-            if let audio, audio.isConfigured {
-                renderThroughEngine(utterance, audio: audio) { [weak self] in
-                    self?.completeSpeaking()
-                }
-            } else {
+        let cleaned = text.replacingOccurrences(of: ">", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isEnabled, !cleaned.isEmpty, !Task.isCancelled else { return }
+        if isSpeaking { stop() }
+        let utterance = AVSpeechUtterance(string: cleaned)
+        utterance.rate = rate
+        utterance.pitchMultiplier = pitch
+        utterance.volume = volume
+        utterance.voice = voiceIdentifier.flatMap(AVSpeechSynthesisVoice.init(identifier:))
+            ?? AVSpeechSynthesisVoice(language: "en-US")
+        generation += 1
+        isSpeaking = true
+        progress = PlaybackProgress()
+        let id = generation
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            guard let audio, audio.isConfigured else {
+                fallback = utterance
                 synthesizer.speak(utterance)
-                // completion arrives via the delegate
-            }
-        }
-    }
-
-    /// Render an utterance to PCM and play it through the AEC engine.
-    private func renderThroughEngine(_ utterance: AVSpeechUtterance,
-                                     audio: AudioGraph,
-                                     onDone: (@Sendable () -> Void)?) {
-        _engineSpeaking = true
-        let outFormat = audio.playerFormat
-        synthesizer.write(utterance) { [weak self] buffer in
-            guard let self else { return }
-            guard let pcm = buffer as? AVAudioPCMBuffer else { return }
-            if pcm.frameLength == 0 {
-                // Terminal zero-length buffer = synthesis finished. (The synth
-                // delegate's didFinish does NOT fire for write().)
-                self._engineSpeaking = false
-                onDone?()
                 return
             }
-            if let converted = Self.convert(pcm, to: outFormat) {
-                audio.play(converted)
+            resetWatchdog()
+            // Preserve the order of PCM callbacks, including the end marker.
+            synthesizer.write(utterance) { @Sendable [weak self] buffer in
+                guard let pcm = buffer as? AVAudioPCMBuffer else { return }
+                DispatchQueue.main.async { self?.render(pcm, id: id) }
             }
         }
     }
 
-    /// Convert a synthesized buffer (often Int16) to the engine's output format.
-    private static func convert(_ input: AVAudioPCMBuffer, to outFormat: AVAudioFormat) -> AVAudioPCMBuffer? {
-        if input.format == outFormat { return input }
-        guard let converter = AVAudioConverter(from: input.format, to: outFormat) else { return nil }
-        let ratio = outFormat.sampleRate / input.format.sampleRate
+    private func render(_ pcm: AVAudioPCMBuffer, id: Int) {
+        guard generation == id, isSpeaking, let audio else { return }
+        if pcm.frameLength <= 1 {
+            progress.endSynthesis()
+            if progress.complete { finish() }
+            return
+        }
+        guard let converted = Self.convert(pcm, to: audio.playerFormat) else { return }
+        progress.scheduled()
+        audio.play(converted) { [weak self] in
+            Task { @MainActor in
+                guard let self, self.generation == id, self.isSpeaking else { return }
+                self.progress.played()
+                if self.progress.complete { self.finish() }
+                else { self.resetWatchdog() }
+            }
+        }
+    }
+
+    // Release a stalled turn if the device stops callbacks after a route change.
+    private func resetWatchdog() {
+        watchdog?.cancel()
+        watchdog = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(10))
+            if !Task.isCancelled { self?.stop() }
+        }
+    }
+
+    private static func convert(_ input: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        if input.format == format { return input }
+        guard let converter = AVAudioConverter(from: input.format, to: format) else { return nil }
+        let ratio = format.sampleRate / input.format.sampleRate
         let capacity = AVAudioFrameCount(Double(input.frameLength) * ratio) + 1024
-        guard let output = AVAudioPCMBuffer(pcmFormat: outFormat, frameCapacity: capacity) else { return nil }
+        guard let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return nil }
         var consumed = false
         var error: NSError?
         converter.convert(to: output, error: &error) { _, status in
             if consumed {
-                status.pointee = .noDataNow
+                status.pointee = .endOfStream
                 return nil
             }
             consumed = true
             status.pointee = .haveData
             return input
         }
-        return error == nil ? output : nil
+        return error == nil && output.frameLength > 0 ? output : nil
     }
 
-    private nonisolated func completeSpeaking() {
-        continuationLock.lock()
-        let cont = _speakContinuation
-        _speakContinuation = nil
-        continuationLock.unlock()
-        cont?.resume()
+    private func finish() {
+        watchdog?.cancel()
+        watchdog = nil
+        fallback = nil
+        isSpeaking = false
+        continuation?.resume()
+        continuation = nil
     }
 
-    /// Stop speaking immediately (also used for barge-in).
     func stop() {
+        finish()
         synthesizer.stopSpeaking(at: .immediate)
         audio?.stopPlayback()
-        _engineSpeaking = false
-        completeSpeaking()
     }
-
-    func pause() { synthesizer.pauseSpeaking(at: .word) }
-    func resume() { synthesizer.continueSpeaking() }
 
     func increaseRate() { rate = min(rate + 0.05, AVSpeechUtteranceMaximumSpeechRate) }
     func decreaseRate() { rate = max(rate - 0.05, AVSpeechUtteranceMinimumSpeechRate) }
-
-    private func cleanForSpeech(_ text: String) -> String {
-        var result = text
-        while result.contains("  ") { result = result.replacingOccurrences(of: "  ", with: " ") }
-        result = result.trimmingCharacters(in: .whitespacesAndNewlines)
-        result = result.replacingOccurrences(of: ">", with: "")
-        return result
-    }
-
-    static func availableVoices(language: String = "en") -> [AVSpeechSynthesisVoice] {
-        AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix(language) }
-            .sorted { $0.name < $1.name }
-    }
 }
 
 extension SpeechOutput: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didFinish utterance: AVSpeechUtterance) {
-        completeSpeaking()
+        finishFallback(utterance)
     }
+
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer,
                                        didCancel utterance: AVSpeechUtterance) {
-        completeSpeaking()
+        finishFallback(utterance)
+    }
+
+    private nonisolated func finishFallback(_ utterance: AVSpeechUtterance) {
+        let id = ObjectIdentifier(utterance)
+        Task { @MainActor in
+            guard let fallback, ObjectIdentifier(fallback) == id else { return }
+            finish()
+        }
     }
 }
