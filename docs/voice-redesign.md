@@ -1,5 +1,8 @@
 # HearZork — Voice System Redesign
 
+> **Historical proposal.** The design and code references below describe earlier work.
+> See [Development](development.md) for current behavior and [Voice play](voice-play.md) for instructions.
+
 **Scope:** Full rewrite of the voice layer; targeted fixes to the Z-machine interpreter
 (kept). Companion to [`recognition-system.md`](recognition-system.md), which is the deep
 dive on the recognition pipeline (dictionary → custom LM → matcher); this document is the

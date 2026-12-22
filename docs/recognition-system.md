@@ -1,5 +1,8 @@
 # HearZork — Speech Recognition System
 
+> **Historical proposal.** The design and code references below describe earlier work.
+> See [Development](development.md) for current behavior and [Voice play](voice-play.md) for instructions.
+
 How HearZork should turn a spoken command into Z-machine parser input.
 
 This document specifies the **recognition pipeline** only: getting clean audio in,

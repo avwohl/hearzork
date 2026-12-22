@@ -1,5 +1,8 @@
 # HearZork - Plan
 
+> **Historical proposal.** The design and code references below describe earlier work.
+> See [Development](development.md) for current behavior and [Voice play](voice-play.md) for instructions.
+
 A Z-machine interpreter for the visually impaired, operated entirely by voice.
 iOS (primary) and macOS.
 
